@@ -18,24 +18,25 @@ import androidx.media3.common.MediaItem;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
-import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.ui.PlayerView;
-import java.util.Collections;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 public final class PlaybackActivity extends Activity {
     private static final String PLAYBACK_HINT = "OK — пауза / пуск     ← → — перемотка     ↓ — управление     Menu — ещё     Назад — скрыть / каталог";
     private static final String DIALOG_HINT = "Стрелки — выбор     OK — нажать кнопку     Назад — каталог";
+    private static final long LOAD_TIMEOUT_MS = 60_000;
     private final ExecutorService network = Executors.newSingleThreadExecutor();
-    private Future<?> streamRequest;
+    private HttpRequests streamRequest;
+    private HttpRequests playbackRequests;
+    private Runnable loadTimeout;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private PlayerView playerView;
     private ExoPlayer player;
@@ -47,17 +48,21 @@ public final class PlaybackActivity extends Activity {
     private PlayerTimeline timebar;
     private TextView durationText;
     private SeekPreview seekPreview;
-    private boolean seeking, seekWasPlaying, dialogOpen;
+    private boolean seeking, seekWasPlaying, dialogOpen, firstFrameRendered;
+    private boolean consumingCancelKey;
     private EpisodePicker episodePicker;
+    private android.app.AlertDialog playerDialog;
     private View pressedButton;
-    private long seekOrigin, seekTarget;
+    private long seekTarget;
+    private final int[] timelineLocation = new int[2], previewParentLocation = new int[2];
+    private long displayedPosition = -1, displayedDuration = -1;
     private final Runnable hideTransport = () -> {
         if (player != null && player.getPlayWhenReady() && !seeking && !dialogOpen) hideTransport();
     };
     private final Runnable progressTick = new Runnable() {
         @Override public void run() {
             updateTimeline();
-            if (active) handler.postDelayed(this, 500);
+            if (resumed && transport.getVisibility() == View.VISIBLE && !seeking) handler.postDelayed(this, 500);
         }
     };
     private TextView countdown;
@@ -66,6 +71,7 @@ public final class PlaybackActivity extends Activity {
     private long nextDeadline;
     private Runnable nextTick;
     private Show show;
+    private List<CatalogRepository.Episode> catalog;
     private LinearLayout messagePanel, endPanel;
     private TextView status, heading, hint;
     private Button retry, diagnostics, officialSite;
@@ -87,23 +93,18 @@ public final class PlaybackActivity extends Activity {
         nextUrl = getIntent().getStringExtra("nextUrl");
         nextTitle = getIntent().getStringExtra("nextTitle");
         show = Show.fromUrl(episodeUrl);
-        if (show == null) { finish(); return; }
+        if (show == null || show.episodeId(episodeUrl) == null) { finish(); return; }
+        catalog = watch.cachedCatalog(show);
         if (title == null) title = watch.title(show, episodeUrl);
-        if (nextUrl != null && Show.fromUrl(nextUrl) != show) nextUrl = null;
+        if (show.episodeId(nextUrl) == null) nextUrl = null;
         if (nextUrl == null) {
-            try {
-                org.json.JSONArray catalog = new org.json.JSONArray(prefs.getString(show.key("catalog"), "[]"));
-                for (int i = 0; i + 1 < catalog.length(); i++) {
-                    if (!episodeUrl.equals(catalog.getJSONObject(i).getString("u"))) continue;
-                    org.json.JSONObject next = catalog.getJSONObject(i + 1);
-                    if (Show.fromUrl(next.getString("u")) != show) break;
-                    nextUrl = next.getString("u");
-                    nextTitle = show.title + " · " + next.getInt("s") + " сезон · " + next.getInt("n") + " серия";
-                    break;
-                }
-            } catch (org.json.JSONException ignored) { }
+            CatalogRepository.Episode next = adjacentEpisode(1);
+            if (next != null) {
+                nextUrl = next.url;
+                nextTitle = show.title + " · " + next.title();
+            }
         }
-        resumePosition = prefs.getLong("position:" + episodeUrl, 0);
+        resumePosition = Math.max(0, prefs.getLong("position:" + episodeUrl, 0));
         if (state != null) {
             resumePosition = Math.max(0, state.getLong("position", resumePosition));
             playWhenReady = state.getBoolean("playWhenReady", true);
@@ -118,15 +119,7 @@ public final class PlaybackActivity extends Activity {
         FrameLayout root = new FrameLayout(this); root.setBackgroundColor(Color.BLACK);
         playerView = new PlayerView(this); playerView.setId(View.generateViewId());
         playerView.setUseController(false);
-        playerView.setControllerShowTimeoutMs(4000);
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
-        playerView.setShowNextButton(false); playerView.setShowPreviousButton(false);
-        View progress = playerView.findViewById(androidx.media3.ui.R.id.exo_progress);
-        if (progress instanceof androidx.media3.ui.DefaultTimeBar) {
-            androidx.media3.ui.DefaultTimeBar bar = (androidx.media3.ui.DefaultTimeBar) progress;
-            bar.setPlayedColor(TvUi.RED); bar.setScrubberColor(TvUi.ACCENT);
-            bar.setBufferedColor(0xFF6E6E81); bar.setUnplayedColor(TvUi.PANEL);
-        }
         root.addView(playerView, new FrameLayout.LayoutParams(-1, -1));
         String caption=title;
         int split=caption.indexOf(" · ");
@@ -135,7 +128,7 @@ public final class PlaybackActivity extends Activity {
         int newline=caption.indexOf('\n');
         if(newline>=0)styled.setSpan(new android.text.style.RelativeSizeSpan(.72f),newline+1,caption.length(),0);
         heading = TvUi.text(this, "", 22, TvUi.TEXT);heading.setText(styled);
-        android.graphics.drawable.Drawable logo=getDrawable(R.drawable.brand_mark);logo.setBounds(0,0,dp(36),dp(26));
+        android.graphics.drawable.Drawable logo=getDrawable(R.drawable.brand_mark);logo.setBounds(0,0,Math.round(dp(26)*logo.getIntrinsicWidth()/(float)Math.max(1,logo.getIntrinsicHeight())),dp(26));
         heading.setCompoundDrawables(logo,null,null,null);heading.setCompoundDrawablePadding(dp(14));
         heading.setPadding(dp(32), dp(20), dp(32), dp(20));
         TvUi.bold(heading); heading.setBackground(new android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,new int[]{0xB3000000,0x00000000}));
@@ -213,7 +206,7 @@ public final class PlaybackActivity extends Activity {
         endPanel.setGravity(Gravity.CENTER); endPanel.setPadding(dp(32), dp(24), dp(32), dp(24));
         endPanel.setBackground(TvUi.shape(this, TvUi.PANEL, 0)); endPanel.setVisibility(View.GONE);
         TextView done = TvUi.text(this, "Выпуск закончился", 25, TvUi.TEXT); endPanel.addView(done);
-        if (nextUrl != null && CatalogRepository.isSitePage(nextUrl)) {
+        if (nextUrl != null) {
             Button next = TvUi.button(this, "Следующая серия");
             TvUi.primary(next);
             next.setOnClickListener(v -> openNext());
@@ -242,7 +235,7 @@ public final class PlaybackActivity extends Activity {
     /** Fall back to the same official episode that already works in the TV's browser.
      *  Never pass an untrusted page or a direct media URL to another app. */
     private void openOfficialEpisode() {
-        if (!CatalogRepository.isSitePage(episodeUrl)) return;
+        if (!CatalogRepository.isEpisodePage(episodeUrl)) return;
         Intent browser = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(episodeUrl));
         browser.addCategory(Intent.CATEGORY_BROWSABLE);
         try {
@@ -257,89 +250,165 @@ public final class PlaybackActivity extends Activity {
         startPlayback(true);
     }
 
-    private void startPlayback(boolean retryTimeout) {
+    private void startPlayback(boolean allowRetry) {
         cancelAutoNext();
         cancelSeek(); hideTransport();
         rememberPlayback();
         int request = ++generation;
-        if (streamRequest != null) streamRequest.cancel(true);
+        firstFrameRendered = false;
+        cancelStreamLoad();
+        closePlayerDialogs();
+        HttpRequests requests = new HttpRequests();
+        streamRequest = requests;
         releasePlayer(); endPanel.setVisibility(View.GONE);
-        playerView.setUseController(false);
         messagePanel.setVisibility(View.VISIBLE); retry.setVisibility(View.GONE);
         officialSite.setVisibility(View.GONE); diagnostics.setVisibility(View.GONE);
-        status.setText(retryTimeout ? "Получаем видео…" : "Повторно подключаемся к видео…");
+        status.setText(allowRetry ? "Получаем видео…" : "Повторно подключаемся к видео…");
         focusPanel(messagePanel); updateKeepScreenOn();
-        streamRequest = network.submit(() -> {
+        watchForStall(request, allowRetry);
+        network.execute(() -> {
             try {
-                String stream = new CatalogRepository().resolveStream(episodeUrl);
+                String stream = new CatalogRepository().resolveStream(episodeUrl, requests);
                 runOnUiThread(() -> {
-                    if (!active || isDestroyed() || request != generation) return;
-                    DefaultHttpDataSource.Factory data = new DefaultHttpDataSource.Factory()
-                            .setUserAgent(SiteHttp.USER_AGENT)
-                            .setConnectTimeoutMs(15000).setReadTimeoutMs(20000)
-                            .setDefaultRequestProperties(Collections.singletonMap("Referer", episodeUrl));
-                    seekPreview.setSource(stream, episodeUrl);
-                    player = new ExoPlayer.Builder(this).setSeekBackIncrementMs(10000).setSeekForwardIncrementMs(10000)
-                            .setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
-                                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
-                            .setHandleAudioBecomingNoisy(true).build();
-                    playerView.setPlayer(player);
-                    player.addListener(new Player.Listener() {
-                        @Override public void onPlaybackStateChanged(int state) {
-                            handlePlaybackState(state);
-                        }
-                        @Override public void onTracksChanged(androidx.media3.common.Tracks tracks) { applyQuality(); }
-                        @Override public void onPlayWhenReadyChanged(boolean ready, int reason) { updateKeepScreenOn(); }
-                        @Override public void onPlayerError(PlaybackException error) {
-                            // Let Media3 finish dispatching the error before replacing the player.
-                            handler.post(() -> handlePlayerError(error, request, retryTimeout));
-                        }
-                    });
-                    MediaItem item = new MediaItem.Builder().setUri(stream).setMimeType(MimeTypes.APPLICATION_M3U8).build();
-                    player.setMediaSource(new HlsMediaSource.Factory(data).createMediaSource(item));
-                    applyQuality();
-                    player.seekTo(resumePosition); player.prepare(); player.setPlayWhenReady(playWhenReady && !pausedByLifecycle);
-                    status.setText("Загружаем выпуск…"); updateKeepScreenOn();
+                    if (!isCurrentRequest(request)) return;
+                    streamRequest = null;
+                    try {
+                        preparePlayer(stream, request, allowRetry);
+                    } catch (RuntimeException ex) {
+                        showLoadError("Плеер: ", ex);
+                    }
                 });
             } catch (Exception ex) {
                 runOnUiThread(() -> {
-                    if (!active || isDestroyed() || request != generation) return;
-                    android.util.Log.w("UTVRemote", "Stream resolution failed", ex);
-                    NetworkDiagnostics.save(this, "Видео: " + title, ex);
-                    showError(NetworkDiagnostics.playbackSummary(ex));
+                    if (isCurrentRequest(request)) showLoadError("Видео: ", ex);
                 });
             }
         });
     }
 
-    private void handlePlayerError(PlaybackException error, int request, boolean retryTimeout) {
-        if (!active || isDestroyed() || request != generation) return;
-        android.util.Log.w("UTVRemote", "Playback failed", error);
-        if (retryTimeout && "TIMEOUT".equals(NetworkDiagnostics.code(error))) {
+    private void preparePlayer(String stream, int request, boolean allowRetry) {
+        seekPreview.setSource(stream, episodeUrl);
+        DefaultRenderersFactory renderers = new DefaultRenderersFactory(this).setEnableDecoderFallback(true);
+        player = new ExoPlayer.Builder(this, renderers).setSeekBackIncrementMs(10000).setSeekForwardIncrementMs(10000)
+                .setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
+                        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
+                .setHandleAudioBecomingNoisy(true).build();
+        playerView.setPlayer(player);
+        player.addListener(new Player.Listener() {
+            @Override public void onPlaybackStateChanged(int state) {
+                if (!isCurrentRequest(request)) return;
+                handlePlaybackState(state);
+                if (state == Player.STATE_BUFFERING) watchForStall(request, allowRetry);
+            }
+            @Override public void onTracksChanged(androidx.media3.common.Tracks tracks) {
+                if (isCurrentRequest(request)) applyQuality();
+            }
+            @Override public void onPlayWhenReadyChanged(boolean ready, int reason) {
+                if (!isCurrentRequest(request)) return;
+                updateTimeline();
+                updateKeepScreenOn();
+            }
+            @Override public void onPlayerError(PlaybackException error) {
+                // Release outside Media3's callback dispatch.
+                handler.post(() -> handlePlayerError(error, request, allowRetry));
+            }
+            @Override public void onRenderedFirstFrame() {
+                if (!isCurrentRequest(request)) return;
+                firstFrameRendered = true;
+                if (player.getPlaybackState() == Player.STATE_READY) {
+                    stopLoadTimeout();
+                    showVideo();
+                }
+            }
+        });
+        MediaItem item = new MediaItem.Builder().setUri(stream).setMimeType(MimeTypes.APPLICATION_M3U8).build();
+        playbackRequests = new HttpRequests();
+        player.setMediaSource(new HlsMediaSource.Factory(VideoHttp.factory(episodeUrl, false, playbackRequests))
+                .createMediaSource(item), resumePosition);
+        applyQuality();
+        player.setPlayWhenReady(playWhenReady && !pausedByLifecycle);
+        status.setText("Загружаем выпуск…");
+        player.prepare();
+        updateKeepScreenOn();
+    }
+
+    private boolean isCurrentRequest(int request) {
+        return active && !isDestroyed() && !isFinishing() && request == generation;
+    }
+
+    private void watchForStall(int request, boolean allowRetry) {
+        stopLoadTimeout();
+        loadTimeout = () -> handlePlayerError(new PlaybackException("Превышено время загрузки выпуска.", null,
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT), request, allowRetry);
+        handler.postDelayed(loadTimeout, LOAD_TIMEOUT_MS);
+    }
+
+    private void stopLoadTimeout() {
+        if (loadTimeout != null) handler.removeCallbacks(loadTimeout);
+        loadTimeout = null;
+    }
+
+    private void cancelStreamLoad() {
+        stopLoadTimeout();
+        if (streamRequest != null) streamRequest.cancel();
+        streamRequest = null;
+    }
+
+    private void handlePlayerError(PlaybackException error, int request, boolean allowRetry) {
+        if (!isCurrentRequest(request)) return;
+        if (allowRetry && NetworkDiagnostics.canRetryPlayback(error)) {
             startPlayback(false);
             return;
         }
-        NetworkDiagnostics.save(this, "Плеер: " + title, error);
+        showLoadError("Плеер: ", error);
+    }
+
+    private void showLoadError(String stage, Throwable error) {
+        NetworkDiagnostics.save(this, stage + title, error);
         showError(NetworkDiagnostics.playbackSummary(error));
     }
 
     private void handlePlaybackState(int state) {
         if (state == Player.STATE_READY && !completed) {
-            if (messagePanel.getVisibility() == View.VISIBLE && retry.getVisibility() != View.VISIBLE) {
-                watch.opened(show, episodeUrl);
-                hint.setText(PLAYBACK_HINT);
-                messagePanel.setVisibility(View.GONE); playerView.requestFocus(); showTransport(false);
+            if (player != null && hasOnlyUnsupportedVideo()) {
+                int request = generation;
+                handler.post(() -> {
+                    if (isCurrentRequest(request) && player != null && hasOnlyUnsupportedVideo())
+                        showLoadError("Плеер: ", new PlaybackException("Дорожка видео не поддерживается.", null,
+                                PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED));
+                });
+            } else if (player != null && (firstFrameRendered || !player.getCurrentTracks().containsType(C.TRACK_TYPE_VIDEO))) {
+                stopLoadTimeout();
+                showVideo();
             }
-            prefs.edit().putString(show.key("lastUrl"), episodeUrl).putString(show.key("lastTitle"), title).apply();
         } else if (state == Player.STATE_ENDED) {
+            stopLoadTimeout();
             completed = true; resumePosition = 0; watch.mark(show, episodeUrl, true);
             showCompleted();
+            ExoPlayer ended = player;
+            handler.post(() -> { if (completed && player == ended) releasePlayer(); });
         }
+        updateKeepScreenOn();
+    }
+    private boolean hasOnlyUnsupportedVideo() {
+        androidx.media3.common.Tracks tracks = player.getCurrentTracks();
+        return tracks.containsType(C.TRACK_TYPE_VIDEO) && !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
+                && !tracks.isTypeSupported(C.TRACK_TYPE_VIDEO);
+    }
+    private void showVideo() {
+        if (completed || messagePanel.getVisibility() != View.VISIBLE || retry.getVisibility() == View.VISIBLE) return;
+        watch.opened(show, episodeUrl);
+        prefs.edit().putString(show.key("lastUrl"), episodeUrl).putString(show.key("lastTitle"), title).apply();
+        hint.setText(PLAYBACK_HINT);
+        messagePanel.setVisibility(View.GONE);
+        playerView.requestFocus();
+        showTransport(false);
         updateKeepScreenOn();
     }
     private void showCompleted() {
         cancelSeek(); hideTransport();
-        messagePanel.setVisibility(View.GONE); playerView.setUseController(false);
+        closePlayerDialogs();
+        messagePanel.setVisibility(View.GONE);
         endPanel.setVisibility(View.VISIBLE); focusPanel(endPanel); maybeAutoNext(); updateKeepScreenOn();
     }
     // Keep remote focus inside the visible dialog, including while Retry is hidden.
@@ -370,10 +439,14 @@ public final class PlaybackActivity extends Activity {
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
     private void showError(String text) {
+        ++generation;
+        cancelStreamLoad();
         cancelSeek(); hideTransport();
         rememberPlayback();
-        if (player != null) player.pause();
-        playerView.setUseController(false);
+        closePlayerDialogs();
+        releasePlayer();
+        completed = false;
+        endPanel.setVisibility(View.GONE);
         status.setText(text); messagePanel.setVisibility(View.VISIBLE);
         retry.setVisibility(View.VISIBLE); officialSite.setVisibility(View.VISIBLE);
         diagnostics.setVisibility(View.VISIBLE);
@@ -396,23 +469,38 @@ public final class PlaybackActivity extends Activity {
         if (completed || state == Player.STATE_ENDED) position = 0;
         else if (duration != C.TIME_UNSET && duration > 0) position = Math.min(position, duration);
         resumePosition = position;
-        SharedPreferences.Editor edit = prefs.edit().putLong("position:" + episodeUrl, position);
-        if (duration != C.TIME_UNSET && duration > 0) edit.putLong("duration:" + episodeUrl, duration);
-        edit.apply();
+        String positionKey = "position:" + episodeUrl, durationKey = "duration:" + episodeUrl;
+        boolean durationChanged = duration != C.TIME_UNSET && duration > 0 && duration != prefs.getLong(durationKey, 0);
+        if (position != prefs.getLong(positionKey, 0) || durationChanged) {
+            SharedPreferences.Editor edit = prefs.edit().putLong(positionKey, position);
+            if (durationChanged) edit.putLong(durationKey, duration);
+            edit.apply();
+        }
     }
     private void releasePlayer() {
+        if (seekPreview != null) seekPreview.close();
+        if (playbackRequests != null) {
+            playbackRequests.cancel();
+            playbackRequests = null;
+        }
         if (player == null) return;
-        seekPreview.close(); playerView.setPlayer(null); player.release(); player = null;
+        ExoPlayer previous = player;
+        player = null;
+        playerView.setPlayer(null);
+        previous.release();
     }
     @Override protected void onStart() {
         super.onStart(); if (playerView == null) return;
         active = true;
         if (completed) showCompleted(); else startPlayback();
-        handler.postDelayed(saveTick, 5000); handler.post(progressTick);
+        handler.postDelayed(saveTick, 5000);
     }
     @Override protected void onPause() {
-        if(episodePicker!=null)episodePicker.dismiss();
-        cancelAutoNext(); cancelSeek(); cancelButtonPress(); handler.removeCallbacks(hideTransport); rememberPlayback(); pausedByLifecycle = true; resumed = false;
+        resumed = false;
+        closePlayerDialogs();
+        cancelAutoNext(); cancelSeek(); cancelButtonPress();
+        handler.removeCallbacks(hideTransport); handler.removeCallbacks(progressTick);
+        rememberPlayback(); pausedByLifecycle = true;
         if (player != null) player.pause();
         if (playerView != null) updateKeepScreenOn();
         super.onPause();
@@ -426,7 +514,7 @@ public final class PlaybackActivity extends Activity {
     }
     @Override protected void onStop() {
         active = false; ++generation;
-        if (streamRequest != null) streamRequest.cancel(true);
+        cancelStreamLoad();
         handler.removeCallbacks(progressTick); handler.removeCallbacks(hideTransport); handler.removeCallbacks(saveTick); savePosition(); releasePlayer(); super.onStop();
     }
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -434,7 +522,10 @@ public final class PlaybackActivity extends Activity {
         state.putLong("position", resumePosition); state.putBoolean("playWhenReady", playWhenReady);
         state.putBoolean("completed", completed); state.putBoolean("autoCancelled", autoCancelled); super.onSaveInstanceState(state);
     }
-    @Override protected void onDestroy() { cancelAutoNext(); network.shutdownNow(); handler.removeCallbacksAndMessages(null); super.onDestroy(); }
+    @Override protected void onDestroy() {
+        cancelAutoNext(); cancelStreamLoad(); closePlayerDialogs(); releasePlayer();
+        network.shutdownNow(); handler.removeCallbacksAndMessages(null); super.onDestroy();
+    }
     @Override public void onBackPressed() {
         if (messagePanel == null || messagePanel.getVisibility() == View.VISIBLE || endPanel.getVisibility() == View.VISIBLE) { cancelAutoNext(); finish(); return; }
         if (seeking) { cancelSeek(); showTransport(false); return; }
@@ -444,7 +535,17 @@ public final class PlaybackActivity extends Activity {
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         int key = event.getKeyCode();
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
-        if (endPanel != null && endPanel.getVisibility() == View.VISIBLE && down) cancelAutoNext();
+        boolean ok = key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER;
+        if (consumingCancelKey && ok && (!down || event.getRepeatCount() > 0)) {
+            if (!down) consumingCancelKey = false;
+            return true;
+        }
+        if (down) consumingCancelKey = false;
+        if (endPanel != null && endPanel.getVisibility() == View.VISIBLE && down && nextTick != null) {
+            consumingCancelKey = getCurrentFocus() == cancelNext && ok;
+            cancelAutoNext();
+            if (consumingCancelKey) return true;
+        }
         if (player == null || messagePanel.getVisibility() == View.VISIBLE || endPanel.getVisibility() == View.VISIBLE)
             return super.dispatchKeyEvent(event);
         if (key == KeyEvent.KEYCODE_BACK) {
@@ -453,6 +554,18 @@ public final class PlaybackActivity extends Activity {
         }
         if (key == KeyEvent.KEYCODE_MENU) {
             if (down && event.getRepeatCount() == 0) { cancelButtonPress(); if (seeking) cancelSeek(); chooseActions(); }
+            return true;
+        }
+        // Remote track keys switch episodes; openEpisode saves the current position first.
+        if (key == KeyEvent.KEYCODE_MEDIA_NEXT || key == KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
+            if (down && event.getRepeatCount() == 0) {
+                cancelButtonPress();
+                if (key == KeyEvent.KEYCODE_MEDIA_NEXT) { if (nextUrl != null) openNext(); }
+                else {
+                    CatalogRepository.Episode previous = adjacentEpisode(-1);
+                    if (previous != null) openEpisode(previous.url, show.title + " · " + previous.title());
+                }
+            }
             return true;
         }
         View focused = getWindow().getDecorView().findFocus();
@@ -513,8 +626,11 @@ public final class PlaybackActivity extends Activity {
     }
     private void positionPreview(){
         if(!seeking||timebar.getWidth()==0)return;
-        int[] bar=new int[2],root=new int[2];timebar.getLocationOnScreen(bar);((View)seekPreview.view.getParent()).getLocationOnScreen(root);
-        seekPreview.positionAt(bar[0]-root[0]+timebar.markerX(),bar[1]-root[1]+timebar.getHeight()/2,((View)seekPreview.view.getParent()).getWidth());
+        View parent = (View) seekPreview.view.getParent();
+        timebar.getLocationOnScreen(timelineLocation);
+        parent.getLocationOnScreen(previewParentLocation);
+        seekPreview.positionAt(timelineLocation[0] - previewParentLocation[0] + timebar.markerX(),
+                timelineLocation[1] - previewParentLocation[1] + timebar.getHeight() / 2, parent.getWidth());
     }
     private void chooseActions(){
         if(player==null)return;
@@ -524,15 +640,27 @@ public final class PlaybackActivity extends Activity {
             if (player == null) return;
             player.seekTo(0);player.play();showTransport(false);
         });
-        String previous=adjacentEpisode(-1);
-        if(previous!=null){labels.add("Предыдущая серия");actions.add(()->openEpisode(previous,watch.title(show,previous)));}
+        CatalogRepository.Episode previous = adjacentEpisode(-1);
+        if (previous != null) {
+            labels.add("Предыдущая серия");
+            actions.add(() -> openEpisode(previous.url, show.title + " · " + previous.title()));
+        }
         if(nextUrl!=null){labels.add("Следующая серия");actions.add(()->openNext());}
         labels.add("Серии");actions.add(()->chooseEpisode());
         dialogOpen=true;showTransport(false);
         Runnable[] selectedAction={null};
         android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("Управление")
                 .setItems(labels.toArray(new String[0]),(d,index)->{selectedAction[0]=actions.get(index);d.dismiss();}).setNegativeButton("Назад",null).create();
-        dialog.setOnDismissListener(d->{dialogOpen=false;showTransport(true);if(selectedAction[0]!=null)selectedAction[0].run();});dialog.show();
+        playerDialog = dialog;
+        dialog.setOnDismissListener(d -> {
+            if (playerDialog != dialog) return;
+            playerDialog = null;
+            dialogOpen = false;
+            if (!resumed || player == null || isFinishing()) return;
+            showTransport(true);
+            if (selectedAction[0] != null) selectedAction[0].run();
+        });
+        dialog.show();
     }
     private void updateHint(){
         if(hint==null||(messagePanel!=null&&messagePanel.getVisibility()==View.VISIBLE)||(endPanel!=null&&endPanel.getVisibility()==View.VISIBLE))return;
@@ -546,12 +674,14 @@ public final class PlaybackActivity extends Activity {
         updateHint();
         updateTimeline();
         if (focus) pauseButton.requestFocus();
+        handler.removeCallbacks(progressTick);
+        if (resumed && !seeking) handler.postDelayed(progressTick, 500);
         handler.removeCallbacks(hideTransport);
         if (player != null && player.getPlayWhenReady() && !seeking && !dialogOpen) handler.postDelayed(hideTransport, 4000);
     }
     private void cancelButtonPress(){if(pressedButton!=null){pressedButton.setPressed(false);pressedButton=null;}}
     private void hideTransport() {
-        cancelButtonPress();handler.removeCallbacks(hideTransport);
+        cancelButtonPress();handler.removeCallbacks(hideTransport);handler.removeCallbacks(progressTick);
         if (transport == null) return;
         transport.setVisibility(View.GONE); heading.setVisibility(View.GONE); hint.setVisibility(View.GONE);
         playerView.requestFocus();
@@ -563,17 +693,25 @@ public final class PlaybackActivity extends Activity {
     private void updateTimeline() {
         if (player == null || transport == null || transport.getVisibility() != View.VISIBLE) return;
         long duration = player.getDuration(), position = seeking ? seekTarget : player.getCurrentPosition();
-        timeline.setText(time(player.getCurrentPosition()));
-        durationText.setText(duration>0?time(duration):"—:—");
+        long current = Math.max(0, player.getCurrentPosition()) / 1000;
+        if (current != displayedPosition) {
+            displayedPosition = current;
+            timeline.setText(time(current * 1000));
+        }
+        if (duration != displayedDuration) {
+            displayedDuration = duration;
+            durationText.setText(duration>0?time(duration):"—:—");
+        }
         timebar.update(position,duration);
-        pauseButton.setText(player.getPlayWhenReady()?"Пауза":"Продолжить");
+        String playLabel = player.getPlayWhenReady() ? "Пауза" : "Продолжить";
+        if (!playLabel.contentEquals(pauseButton.getText())) pauseButton.setText(playLabel);
         if(seeking)positionPreview();
     }
     private void moveSeek(int direction, int repeats) {
         long duration = player.getDuration();
-        if (duration <= 0 || duration == C.TIME_UNSET) { showTransport(false); return; }
+        if (duration <= 0 || !player.isCurrentMediaItemSeekable()) { showTransport(false); return; }
         if (!seeking) {
-            seeking = true; seekOrigin = player.getCurrentPosition(); seekTarget = seekOrigin;
+            seeking = true; seekTarget = player.getCurrentPosition();
             seekWasPlaying = player.getPlayWhenReady(); player.pause();
         }
         long step = repeats < 5 ? 10000 : repeats < 15 ? 30000 : 60000;
@@ -589,57 +727,87 @@ public final class PlaybackActivity extends Activity {
         seeking = false; seekPreview.close();
         if (player != null) player.setPlayWhenReady(seekWasPlaying);
     }
-    private String adjacentEpisode(int offset) {
-        try {
-            org.json.JSONArray list = new org.json.JSONArray(prefs.getString(show.key("catalog"), "[]"));
-            for (int i = 0; i < list.length(); i++) {
-                if (!episodeUrl.equals(list.getJSONObject(i).getString("u"))) continue;
-                int index = i + offset;
-                if (index < 0 || index >= list.length()) return null;
-                String url = list.getJSONObject(index).getString("u");
-                return Show.fromUrl(url) == show ? url : null;
-            }
-        } catch (org.json.JSONException ignored) { }
+    private CatalogRepository.Episode adjacentEpisode(int offset) {
+        for (int i = 0; i < catalog.size(); i++) {
+            if (!episodeUrl.equals(catalog.get(i).url)) continue;
+            int index = i + offset;
+            return index >= 0 && index < catalog.size() ? catalog.get(index) : null;
+        }
         return null;
     }
     private void chooseEpisode() {
-        if(episodePicker!=null && episodePicker.isShowing())return;
+        if(player == null || dialogOpen)return;
         cancelButtonPress();dialogOpen=true;showTransport(false);
         episodePicker=new EpisodePicker(this,show,episodeUrl,watch,url->openEpisode(url,watch.title(show,url)));
-        episodePicker.setOnDismissListener(d->{episodePicker=null;dialogOpen=false;showTransport(true);});
+        EpisodePicker picker = episodePicker;
+        picker.setOnDismissListener(d -> {
+            if (episodePicker != picker) return;
+            episodePicker = null;
+            dialogOpen = false;
+            if (resumed && player != null && !isFinishing()) showTransport(true);
+        });
         episodePicker.show();
     }
     private void openEpisode(String url, String episodeTitle) {
-        if (launchingNext || Show.fromUrl(url) != show) return;
-        launchingNext = true; cancelSeek(); cancelAutoNext(); savePosition();
+        if (launchingNext || show.episodeId(url) == null) return;
+        launchingNext = true;
+        ++generation;
+        cancelSeek();
+        cancelAutoNext();
+        savePosition();
+        cancelStreamLoad();
+        closePlayerDialogs();
+        releasePlayer();
         startActivity(new Intent(this, PlaybackActivity.class).putExtra("url", url).putExtra("title", episodeTitle)); finish();
     }
     private void applyQuality() {
-        if (player != null) VideoQuality.apply(player, prefs.getInt("quality", 0));
-        quality.setText("Качество · " + VideoQuality.label(player == null ? prefs.getInt("quality", 0) : VideoQuality.effective(player.getCurrentTracks(), prefs.getInt("quality", 0))));
+        int requested = prefs.getInt("quality", 0);
+        if (player != null) VideoQuality.apply(player, requested);
+        String label = "Качество · " + VideoQuality.label(player == null ? requested : VideoQuality.effective(player.getCurrentTracks(), requested));
+        if (!label.contentEquals(quality.getText())) quality.setText(label);
     }
     private void chooseQuality() {
         if (player == null) return;
         java.util.List<Integer> values = new ArrayList<>(VideoQuality.available(player.getCurrentTracks()));
         String[] labels = new String[values.size()]; int selected = 0;
+        int effective = VideoQuality.effective(player.getCurrentTracks(), prefs.getInt("quality", 0));
         for (int i = 0; i < values.size(); i++) {
-            labels[i] = VideoQuality.label(values.get(i)); if (values.get(i) == VideoQuality.effective(player.getCurrentTracks(), prefs.getInt("quality", 0))) selected = i;
+            labels[i] = VideoQuality.label(values.get(i)); if (values.get(i) == effective) selected = i;
         }
         dialogOpen = true; showTransport(false);
         android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this).setTitle("Качество видео")
                 .setSingleChoiceItems(labels, selected, (choice, index) -> {
                     prefs.edit().putInt("quality", values.get(index)).apply(); applyQuality(); choice.dismiss();
                 }).setNegativeButton("Назад", null).create();
-        dialog.setOnDismissListener(d -> { dialogOpen = false; showTransport(true); });
+        playerDialog = dialog;
+        dialog.setOnDismissListener(d -> {
+            if (playerDialog != dialog) return;
+            playerDialog = null;
+            dialogOpen = false;
+            if (resumed && player != null && !isFinishing()) showTransport(true);
+        });
         dialog.show();
     }
+    private void closePlayerDialogs() {
+        if (episodePicker != null) {
+            EpisodePicker picker = episodePicker;
+            episodePicker = null;
+            picker.dismiss();
+        }
+        if (playerDialog != null) {
+            android.app.AlertDialog dialog = playerDialog;
+            playerDialog = null;
+            dialog.dismiss();
+        }
+        dialogOpen = false;
+    }
     private void openNext() {
-        if (launchingNext || nextUrl == null || Show.fromUrl(nextUrl) != show) return;
+        if (launchingNext || show.episodeId(nextUrl) == null) return;
         openEpisode(nextUrl, nextTitle);
     }
     private void maybeAutoNext() {
         if (!active || !resumed || autoCancelled || nextTick != null || !prefs.getBoolean("autoNext", false)
-                || nextUrl == null || Show.fromUrl(nextUrl) != show) return;
+                || show.episodeId(nextUrl) == null) return;
         secondsLeft = Math.max(5, Math.min(30, prefs.getInt("nextDelay", 10)));
         nextDeadline = android.os.SystemClock.uptimeMillis() + secondsLeft * 1000L;
         countdown.setVisibility(View.VISIBLE); cancelNext.setVisibility(View.VISIBLE);
@@ -661,7 +829,7 @@ public final class PlaybackActivity extends Activity {
         if (countdown != null) countdown.setVisibility(View.GONE);
         if (cancelNext != null) {
             boolean wasVisible = cancelNext.getVisibility() == View.VISIBLE;
-            View focused = getWindow().getDecorView().findFocus(); cancelNext.setVisibility(View.GONE);
+            View focused = getWindow().getDecorView().findFocus(); cancelNext.setPressed(false); cancelNext.setVisibility(View.GONE);
             if (wasVisible && endPanel != null && endPanel.getVisibility() == View.VISIBLE) {
                 focusPanel(endPanel);
                 if (focused != null && focused != cancelNext && focused.getVisibility() == View.VISIBLE) focused.requestFocus();

@@ -19,7 +19,7 @@ import java.util.concurrent.*;
 import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk=31, qualifiers="w960dp-h540dp-land-mdpi")
+@Config(sdk=31, qualifiers="w960dp-h540dp-land-mdpi", shadows=PortableFileProviderPaths.class)
 public final class SettingsUpdatesTest {
     private ActivityController<SettingsActivity> controller;
     private SettingsActivity activity;
@@ -80,6 +80,19 @@ public final class SettingsUpdatesTest {
         assertNotNull(first); assertFalse(first.exists()); assertTrue(field("download").isEnabled());
         field("download").performClick(); queue.complete();
         assertNotEquals(first.getPath(), repository.lastFile.getPath()); assertFalse(repository.lastFile.exists()); assertNoInstaller();
+    }
+    @Test public void missingVerifiedApkCanBeDownloadedAgainAfterCacheEviction() throws Exception {
+        openPermissionScreen();
+        File first = ReflectionHelpers.getField(activity, "verifiedFile");
+        assertTrue(first.delete());
+        field("download").performClick();
+        queue.complete();
+        assertNull(ReflectionHelpers.getField(activity, "verifiedFile"));
+        assertTrue(statusText().contains("APK не найден"));
+        field("download").performClick();
+        queue.complete();
+        assertEquals(2, repository.downloads);
+        assertNotEquals(first, repository.lastFile);
     }
     @Test public void autoCheckToggleAndClearingCustomSourceResetThrottle() throws Exception {
         prefs.edit().putString("updateSource", "https://example.com/release.json").putLong("lastUpdateAttempt", 123).commit();

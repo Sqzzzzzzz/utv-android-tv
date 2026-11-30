@@ -32,6 +32,19 @@ public final class PosterLoaderTest {
         assertNotEquals(first,PosterLoader.cacheFile(dir,"episode1|poster2"));
         assertEquals(dir,first.getParentFile());
     }
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test public void thumbnailIsDecodedToCardWidthWithoutUpscaling() {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        Bitmap.createBitmap(1200, 675, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.PNG, 100, bytes);
+        byte[] source = bytes.toByteArray();
+        Bitmap small = PosterLoader.decode(source, 540);
+        assertEquals(540, small.getWidth());
+        assertFalse(PosterLoader.needsOriginal(small, 540));
+        Bitmap large = PosterLoader.decode(source, 1280);
+        assertEquals(1200, large.getWidth());
+        assertTrue(PosterLoader.needsOriginal(large, 1280));
+        assertTrue(PosterLoader.needsOriginal(null, 540));
+    }
     @Test public void imageRequestsAndRedirectsStayOnTheSupportedHttpsSources() throws Exception {
         assertTrue(PosterLoader.allowed(new URL("https://img.u-tv.ru/u/image.webp")));
         assertTrue(PosterLoader.allowed(new URL("https://cdn.media1.ru/static/videoplatform/posters/video/1/a.png")));

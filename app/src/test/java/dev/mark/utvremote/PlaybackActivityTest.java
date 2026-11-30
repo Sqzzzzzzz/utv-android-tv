@@ -54,6 +54,7 @@ public final class PlaybackActivityTest {
                         case "getPlaybackState": return state;
                         case "getCurrentPosition": return position;
                         case "getDuration": return duration;
+                        case "isCurrentMediaItemSeekable": return true;
                         case "getPlayWhenReady": return playing;
                         case "getPlayerError": return error;
                         case "pause": playing = false; return null;
@@ -133,6 +134,7 @@ public final class PlaybackActivityTest {
             assertEquals(30000, prefs().getLong("position:" + URL, -1));
             assertEquals(30000, (long) ReflectionHelpers.getField(controller.get(), "resumePosition"));
             assertFalse((boolean) ReflectionHelpers.getField(controller.get(), "playWhenReady"));
+            assertNull(ReflectionHelpers.getField(controller.get(), "player"));
         } finally { controller.stop().destroy(); }
     }
     @Test public void playerTimeoutRetriesOnceAndKeepsSavedPositionAndPause() {
@@ -178,6 +180,33 @@ public final class PlaybackActivityTest {
             assertEquals(View.VISIBLE, retry.getVisibility());
             assertTrue(prefs().getString("lastNetworkError", "").contains("Код: TIMEOUT"));
         } finally { controller.pause().stop().destroy(); }
+    }
+    @Test public void stalledPreparationMakesOneRetryThenShowsError() {
+        ActivityController<PlaybackActivity> controller = create(null).start().resume();
+        try {
+            PlaybackActivity activity = controller.get();
+            OfflineExecutor network = ReflectionHelpers.getField(activity, "network");
+            Button retry = ReflectionHelpers.getField(activity, "retry");
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMinutes(2));
+            assertEquals(2, network.requests);
+            assertEquals(View.VISIBLE, retry.getVisibility());
+        } finally { controller.pause().stop().destroy(); }
+    }
+
+    @Test public void pausedQualityDialogCannotReopenControlsOrActAfterStopping() {
+        TestPlayer player = new TestPlayer();
+        ActivityController<PlaybackActivity> controller = ready(player);
+        try {
+            PlaybackActivity activity = controller.get();
+            ReflectionHelpers.callInstanceMethod(activity, "chooseQuality");
+            android.app.AlertDialog dialog = ReflectionHelpers.getField(activity, "playerDialog");
+            assertTrue(dialog.isShowing());
+            controller.pause().stop();
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+            assertFalse(dialog.isShowing());
+            assertNull(ReflectionHelpers.getField(activity, "playerDialog"));
+            assertNull(ReflectionHelpers.getField(activity, "player"));
+        } finally { controller.destroy(); }
     }
     @Test public void pausedStateSurvivesActivityRecreation() {
         prefs().edit().clear().commit();
@@ -338,6 +367,21 @@ public final class PlaybackActivityTest {
             assertNull(org.robolectric.Shadows.shadowOf(c.get()).peekNextStartedActivity());
         } finally {c.pause().stop().destroy();}
     }
+    @Test public void holdingOkOnCancelCannotTriggerAutoplayBeforeKeyUp() {
+        ActivityController<PlaybackActivity> controller = autoplay();
+        try {
+            PlaybackActivity activity = controller.get();
+            Button cancel = ReflectionHelpers.getField(activity, "cancelNext");
+            assertTrue(cancel.requestFocus());
+            activity.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
+                    android.view.KeyEvent.KEYCODE_DPAD_CENTER));
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(6));
+            activity.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_UP,
+                    android.view.KeyEvent.KEYCODE_DPAD_CENTER));
+            assertNull(org.robolectric.Shadows.shadowOf(activity).peekNextStartedActivity());
+            assertNull(ReflectionHelpers.getField(activity, "nextTick"));
+        } finally { controller.pause().stop().destroy(); }
+    }
     @Test public void leavingPlaybackCancelsPendingAutoplay() {
         ActivityController<PlaybackActivity> c=autoplay();
         try {
@@ -376,6 +420,21 @@ public final class PlaybackActivityTest {
     private void key(PlaybackActivity activity, int code) {
         activity.dispatchKeyEvent(new android.view.KeyEvent(0, code));
         activity.dispatchKeyEvent(new android.view.KeyEvent(1, code));
+    }
+    @Test public void remoteNextTrackKeyOpensNextEpisodeAndSavesPosition() {
+        TestPlayer p = new TestPlayer(); ActivityController<PlaybackActivity> c = ready(p);
+        try {
+            String next = "https://www.u-tv.ru/shows/mama-v-16/episodes/1900567/";
+            key(c.get(), android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS);
+            assertNull(org.robolectric.Shadows.shadowOf(c.get()).getNextStartedActivity());
+            ReflectionHelpers.setField(c.get(), "nextUrl", next);
+            ReflectionHelpers.setField(c.get(), "nextTitle", "Мама в 16 · 6 сезон · 2 серия");
+            key(c.get(), android.view.KeyEvent.KEYCODE_MEDIA_NEXT);
+            Intent opened = org.robolectric.Shadows.shadowOf(c.get()).getNextStartedActivity();
+            assertNotNull(opened); assertEquals(next, opened.getStringExtra("url"));
+            assertEquals(185000, prefs().getLong("position:" + URL, 0));
+            assertTrue(c.get().isFinishing());
+        } finally { c.pause().stop().destroy(); }
     }
     @Test public void seekingWaitsForConfirmationAndCancelPreservesPositionAndPause() {
         TestPlayer p = new TestPlayer(); p.playing = false;

@@ -4,15 +4,34 @@ import android.content.SharedPreferences;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.HashSet;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.Collections;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Keeps the original position/history keys compatible with previous APKs. */
 final class WatchState {
+    private static final Pattern MINUTES = Pattern.compile("(\\d{1,4})\\s*(?:мин|m)(?:[^а-яa-z]|$)", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    private static final Pattern HOURS = Pattern.compile("(\\d{1,3})\\s*(?:час(?:а|ов)?|ч|h)(?:[^а-яa-z]|$)", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     final SharedPreferences prefs;
     WatchState(SharedPreferences prefs) { this.prefs = prefs; }
+    List<CatalogRepository.Episode> cachedCatalog(Show show) {
+        List<CatalogRepository.Episode> episodes = new ArrayList<>();
+        try {
+            JSONArray list = new JSONArray(prefs.getString(show.key("catalog"), "[]"));
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject item = list.optJSONObject(i);
+                if (item == null) continue;
+                episodes.add(new CatalogRepository.Episode(item.optInt("s"), item.optInt("n"), item.optString("u"),
+                        item.optString("i"), item.optString("d"), item.optString("t")));
+            }
+        } catch (org.json.JSONException ignored) { }
+        return CatalogRepository.orderedUnique(episodes, show);
+    }
     boolean watched(String url) { return prefs.getBoolean("watched:" + url, false); }
-    boolean isNew(Show show, String url) { return !watched(url) && prefs.getStringSet(show.key("newEpisodes"), new HashSet<>()).contains(url); }
+    boolean isNew(Show show, String url) { return !watched(url) && prefs.getStringSet(show.key("newEpisodes"), Collections.emptySet()).contains(url); }
     void opened(Show show, String url) {
         Set<String> fresh = new HashSet<>(prefs.getStringSet(show.key("newEpisodes"), new HashSet<>()));
         fresh.remove(url);
@@ -25,7 +44,7 @@ final class WatchState {
         edit.apply();
     }
     void resetProgress(Show show, String url) {
-        if (Show.fromUrl(url) != show) return;
+        if (show.episodeId(url) == null) return;
         boolean resume = url.equals(resumeUrl(show));
         SharedPreferences.Editor edit = prefs.edit().remove("position:" + url);
         if (resume || url.equals(prefs.getString(show.key("lastUrl"), "")))
@@ -39,8 +58,10 @@ final class WatchState {
             try {
                 JSONArray old = new JSONArray(prefs.getString(show.key("catalog"), "[]"));
                 for (int i = 0; i < old.length(); i++) {
-                    String url = old.getJSONObject(i).optString("u");
-                    if (Show.fromUrl(url) == show) known.add(url);
+                    JSONObject item = old.optJSONObject(i);
+                    if (item == null) continue;
+                    String url = item.optString("u");
+                    if (show.episodeId(url) != null) known.add(url);
                 }
             } catch (Exception ignored) { }
             initialized = !known.isEmpty();
@@ -56,8 +77,11 @@ final class WatchState {
     long duration(String url, String siteDuration) {
         long actual = prefs.getLong("duration:" + url, 0);
         if (actual > 0) return actual;
-        try { return Long.parseLong(siteDuration.replaceAll("[^0-9]", "")) * 60000; }
-        catch (NumberFormatException ignored) { return 0; }
+        if (siteDuration.matches("[0-9]{1,4}")) return Long.parseLong(siteDuration) * 60_000;
+        Matcher hours = HOURS.matcher(siteDuration), minutes = MINUTES.matcher(siteDuration);
+        long total = hours.find() ? Long.parseLong(hours.group(1)) * 60 : 0;
+        if (minutes.find()) total += Long.parseLong(minutes.group(1));
+        return total * 60_000;
     }
     int progress(String url, String siteDuration) {
         if (watched(url)) return 1000;
@@ -66,13 +90,15 @@ final class WatchState {
     }
     String resumeUrl(Show show) {
         String last = prefs.getString(show.key("lastUrl"), "");
-        if (Show.fromUrl(last) != show) return "";
+        if (show.episodeId(last) == null) return "";
         if (!watched(last)) return last;
         try {
             JSONArray catalog = new JSONArray(prefs.getString(show.key("catalog"), "[]")); boolean found = false;
             for (int i = 0; i < catalog.length(); i++) {
-                String url = catalog.getJSONObject(i).getString("u");
-                if (found && Show.fromUrl(url) == show && !watched(url)) return url;
+                JSONObject item = catalog.optJSONObject(i);
+                if (item == null) continue;
+                String url = item.optString("u");
+                if (found && show.episodeId(url) != null && !watched(url)) return url;
                 if (url.equals(last)) found = true;
             }
         } catch (Exception ignored) { }
@@ -82,7 +108,8 @@ final class WatchState {
         try {
             JSONArray catalog = new JSONArray(prefs.getString(show.key("catalog"), "[]"));
             for (int i = 0; i < catalog.length(); i++) {
-                JSONObject e = catalog.getJSONObject(i);
+                JSONObject e = catalog.optJSONObject(i);
+                if (e == null) continue;
                 if (url.equals(e.optString("u"))) return show.title + " · " + e.getInt("s") + " сезон · " + e.getInt("n") + " серия";
             }
         } catch (Exception ignored) { }

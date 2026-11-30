@@ -131,6 +131,8 @@ public final class UiPreviewTest {
             int season=show==Show.MAMA?6:2;
             assertNotNull(findCard(root,season,1));findCard(root,season,1).requestFocus();
             draw(root,"utv-"+show.slug+".png");
+            View lower=findCard(root,season,4);
+            if(lower!=null){lower.requestFocus();draw(root,"utv-"+show.slug+"-row2.png");}
             } finally {main.pause().stop().destroy();}
         }
 

@@ -44,6 +44,11 @@ public final class NewFeaturesTest {
         assertEquals(0,prefs.getLong("position:"+ONE,-1));watch.mark(Show.MAMA,ONE,false);
         assertFalse(watch.watched(ONE));assertEquals(0,watch.progress(ONE,"60 мин"));
     }
+    @Test public void siteDurationAddsHoursAndMinutesInsteadOfConcatenatingThem() {
+        assertEquals(4_500_000, watch.duration(ONE, "1 ч 15 мин"));
+        assertEquals(4_200_000, watch.duration(ONE, "70 мин"));
+        assertEquals(0, watch.duration(ONE, "Неизвестно"));
+    }
     @Test public void resumeMovesToUnwatchedNextEpisodeAndDisappearsAfterLast() {
         prefs.edit().putString("catalog",catalog()).putString("lastUrl",ONE).putLong("position:"+ONE,12000).commit();
         assertEquals(ONE,watch.resumeUrl(Show.MAMA));watch.mark(Show.MAMA,ONE,true);assertEquals(TWO,watch.resumeUrl(Show.MAMA));
@@ -165,7 +170,8 @@ public final class NewFeaturesTest {
             card.performLongClick();assertEquals(2,org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().getListView().getCount());
         }finally{c.pause().stop().destroy();}
     }
-    @Test public void updateProviderSharesOnlyTheUpdateCache() throws Exception {
+    @Test @Config(shadows = PortableFileProviderPaths.class)
+    public void updateProviderSharesOnlyTheUpdateCache() throws Exception {
         Context app=RuntimeEnvironment.getApplication();File dir=new File(app.getCacheDir(),"updates");dir.mkdirs();File apk=new File(dir,"pending.apk");
         try {
             try(OutputStream out=new FileOutputStream(apk)){out.write(new byte[]{1,2,3});}

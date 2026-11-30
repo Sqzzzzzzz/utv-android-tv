@@ -6,147 +6,246 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.LruCache;
 import android.widget.ImageView;
-import java.io.*;
-import java.net.HttpURLConnection;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.List;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
 
 final class PosterLoader {
     private static final int MAX_IMAGE = 8 * 1024 * 1024;
-    private static final long MAX_DISK = 64L * 1024 * 1024, MAX_AGE = 7L * 24 * 60 * 60 * 1000;
+    private static final int MAX_WIDTH = 1280;
+    private static final long MAX_DISK = 64L * 1024 * 1024;
+    private static final long MAX_AGE = 7L * 24 * 60 * 60 * 1000;
+    private static final Object DISK_LOCK = new Object();
+    private static final LruCache<String, Bitmap> CACHE = new LruCache<>(16 * 1024 * 1024) {
+        @Override protected int sizeOf(String key, Bitmap value) { return value.getAllocationByteCount(); }
+    };
+
+    private static final class Client {
+        static final OkHttpClient INSTANCE = HttpRequests.client(PosterLoader::allowed, 6, 8, 12);
+    }
+
+    private static final class Target {
+        final String url, page, diskKey, memoryKey;
+        final ImageView view;
+        final int width;
+        volatile boolean originalChecked;
+
+        Target(String url, String page, ImageView view, int width) {
+            this.url = url;
+            this.page = page;
+            this.view = view;
+            this.width = Math.max(1, Math.min(MAX_WIDTH, width));
+            diskKey = page + "|" + url;
+            memoryKey = diskKey + "|" + this.width;
+        }
+    }
+
     private final ThreadPoolExecutor workers = (ThreadPoolExecutor) Executors.newFixedThreadPool(3);
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final LruCache<String, Bitmap> cache = new LruCache<>(16 * 1024 * 1024) {
-        @Override protected int sizeOf(String key, Bitmap value) { return value.getByteCount(); }
-    };
-    private volatile boolean closed;
-    private volatile int batch;
-    // Changing seasons cancels queued requests and prevents obsolete results reaching the UI.
-    void newBatch() { ++batch; workers.getQueue().clear(); }
-    void load(String url, String page, ImageView view) {
-        String key = page + "|" + url;
-        view.setTag(key);
-        if (url.isEmpty() || closed) return;
-        Bitmap existing = cache.get(key);
-        if (existing != null) { view.setImageBitmap(existing); return; }
-        int request = batch;
-        File directory = new File(view.getContext().getCacheDir(), "original-posters");
-        File disk = cacheFile(directory, key);
-        workers.execute(() -> {
-            if (stale(request)) return;
-            Bitmap saved = readCache(disk);
-            if (saved != null) { publish(key, saved, view, request); return; }
+    private final List<Target> targets = new ArrayList<>();
+    private HttpRequests batch = new HttpRequests();
+    private boolean paused, closed;
+
+    void newBatch() {
+        cancelBatch();
+        batch = new HttpRequests();
+        targets.clear();
+    }
+
+    void pause() {
+        paused = true;
+        cancelBatch();
+    }
+
+    void resume() {
+        if (!paused || closed) return;
+        paused = false;
+        batch = new HttpRequests();
+        for (Target target : targets) schedule(target);
+    }
+
+    private void cancelBatch() {
+        batch.cancel();
+        workers.getQueue().clear();
+        main.removeCallbacksAndMessages(null);
+    }
+
+    void load(String url, String page, ImageView view, int width) {
+        if (closed || (url.isEmpty() && !CatalogRepository.isEpisodePage(page))) return;
+        Target target = new Target(url, page, view, width);
+        view.setTag(target);
+        targets.add(target);
+        schedule(target);
+    }
+
+    private void schedule(Target target) {
+        if (paused) return;
+        Bitmap cached = CACHE.get(target.memoryKey);
+        if (cached != null) {
+            target.view.setImageBitmap(cached);
+            if (!needsOriginal(cached, target.width) || target.originalChecked || !CatalogRepository.isEpisodePage(target.page)) return;
+        }
+        HttpRequests request = batch;
+        File directory = new File(target.view.getContext().getCacheDir(), "original-posters");
+        workers.execute(() -> load(target, cacheFile(directory, target.diskKey), request, cached));
+    }
+
+    private void load(Target target, File disk, HttpRequests request, Bitmap cached) {
+        if (request.isCancelled()) return;
+        Bitmap image = cached != null ? cached : readCache(disk, target.width);
+        if (image == null && !target.url.isEmpty()) {
             try {
-                Bitmap fallback = decode(download(url));
-                if (fallback != null) main.post(() -> {
-                    if (!stale(request) && key.equals(view.getTag())) view.setImageBitmap(fallback);
-                });
-            } catch (Exception ignored) { }
-            // Queue upgrades after the initial thumbnails, so the catalogue stays responsive.
-            if (!stale(request)) {
-                try { workers.execute(() -> upgrade(page, key, disk, view, request)); }
-                catch (java.util.concurrent.RejectedExecutionException ignored) { }
+                byte[] data = download(target.url, request);
+                image = decode(data, target.width);
+                if (image != null && !request.isCancelled()) writeCache(disk, data);
+            } catch (IOException ignored) { }
+        }
+        if (image != null) publish(target, image, request);
+        if (needsOriginal(image, target.width) && !target.originalChecked
+                && CatalogRepository.isEpisodePage(target.page) && !request.isCancelled()) {
+            Bitmap fallback = image;
+            // Give the other cards their thumbnails before resolving an original.
+            try { workers.execute(() -> upgrade(target, disk, fallback, request)); }
+            catch (RejectedExecutionException ignored) { }
+        }
+    }
+
+    private void upgrade(Target target, File disk, Bitmap fallback, HttpRequests request) {
+        if (request.isCancelled()) return;
+        try {
+            String source = new CatalogRepository().resolvePoster(target.page, request);
+            byte[] data = download(source, request);
+            Bitmap original = decode(data, target.width);
+            if (original != null && (fallback == null || original.getWidth() > fallback.getWidth()) && !request.isCancelled()) {
+                publish(target, original, request);
+                writeCache(disk, data);
+            }
+        } catch (IOException ignored) { }
+        finally { if (!request.isCancelled()) target.originalChecked = true; }
+    }
+
+    static boolean needsOriginal(Bitmap image, int width) {
+        return image == null || image.getWidth() < width;
+    }
+
+    private void publish(Target target, Bitmap image, HttpRequests request) {
+        if (request.isCancelled()) return;
+        CACHE.put(target.memoryKey, image);
+        main.post(() -> {
+            if (!request.isCancelled() && target.view.getTag() == target) target.view.setImageBitmap(image);
+        });
+    }
+
+    static boolean allowed(URL source) {
+        try { return allowed(URI.create(source.toString())); }
+        catch (IllegalArgumentException ignored) { return false; }
+    }
+
+    private static boolean allowed(URI source) {
+        return CatalogRepository.isThumbnailUri(source) || CatalogRepository.isOriginalPosterUri(source);
+    }
+
+    private static byte[] download(String url, HttpRequests request) throws IOException {
+        URI source;
+        try { source = URI.create(url); } catch (IllegalArgumentException error) { throw new IOException(error); }
+        if (!allowed(source)) throw new IOException("Неподдерживаемый адрес постера.");
+        Request http = new Request.Builder().url(url).header("User-Agent", SiteHttp.USER_AGENT)
+                .header("Referer", "https://www.u-tv.ru/").build();
+        return request.execute(Client.INSTANCE, http, response -> {
+            if (response.code() != 200 || response.body() == null || response.body().contentLength() > MAX_IMAGE)
+                throw new IOException("Постер недоступен.");
+            try (InputStream stream = response.body().byteStream();
+                 ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[16384];
+                int count;
+                while ((count = stream.read(buffer)) != -1) {
+                    if (request.isCancelled() || bytes.size() + count > MAX_IMAGE)
+                        throw new IOException("Загрузка постера прервана.");
+                    bytes.write(buffer, 0, count);
+                }
+                return bytes.toByteArray();
             }
         });
     }
-    private void upgrade(String page, String key, File disk, ImageView view, int request) {
-        if (stale(request)) return;
-        try {
-            String source = new CatalogRepository().resolvePoster(page);
-            if (stale(request)) return;
-            byte[] data = download(source);
-            Bitmap original = decode(data);
-            if (original == null || original.getWidth() < 960 || original.getHeight() < 540 || stale(request)) return;
-            publish(key, original, view, request);
-            writeCache(disk, data);
-        } catch (Exception ignored) { /* Keep the thumbnail if the original is unavailable. */ }
-    }
-    private boolean stale(int request) { return closed || request != batch || Thread.currentThread().isInterrupted(); }
-    private void publish(String key, Bitmap image, ImageView view, int request) {
-        if (stale(request)) return;
-        // Keep the detail needed by a TV card without retaining full posters for every episode.
-        int width = Math.min(image.getWidth(), Math.max(640, view.getResources().getDisplayMetrics().widthPixels / 3));
-        Bitmap display = width == image.getWidth() ? image : Bitmap.createScaledBitmap(image, width,
-                Math.max(1, Math.round(image.getHeight() * width / (float) image.getWidth())), true);
-        cache.put(key, display);
-        main.post(() -> { if (!stale(request) && key.equals(view.getTag())) view.setImageBitmap(display); });
-    }
-    static boolean allowed(URL source) {
-        return "https".equals(source.getProtocol()) && source.getUserInfo() == null
-                && (source.getPort() == -1 || source.getPort() == 443)
-                && ("img.u-tv.ru".equals(source.getHost()) || CatalogRepository.isOriginalPoster(source.toString()));
-    }
-    private byte[] download(String url) throws IOException {
-        URL source = new URL(url);
-        for (int redirects = 0; redirects < 4; redirects++) {
-            if (!allowed(source)) throw new IOException("Unsupported poster address");
-            HttpURLConnection connection = (HttpURLConnection) source.openConnection();
-            try {
-                connection.setInstanceFollowRedirects(false);
-                connection.setConnectTimeout(12000); connection.setReadTimeout(12000);
-                connection.setRequestProperty("User-Agent", SiteHttp.USER_AGENT);
-                connection.setRequestProperty("Referer", "https://www.u-tv.ru/");
-                int status = connection.getResponseCode();
-                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
-                    String location = connection.getHeaderField("Location");
-                    if (location == null) throw new IOException("Missing redirect");
-                    source = new URL(source, location); continue;
-                }
-                if (status != 200 || connection.getContentLengthLong() > MAX_IMAGE) throw new IOException("Poster unavailable");
-                try (InputStream stream = connection.getInputStream(); ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
-                    byte[] buffer = new byte[16384]; int count;
-                    while ((count = stream.read(buffer)) != -1) {
-                        if (closed || Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
-                        if (bytes.size() + count > MAX_IMAGE) throw new IOException("Poster too large");
-                        bytes.write(buffer, 0, count);
-                    }
-                    return bytes.toByteArray();
-                }
-            } finally { connection.disconnect(); }
-        }
-        throw new IOException("Too many redirects");
-    }
-    static Bitmap decode(byte[] data) {
-        BitmapFactory.Options size = new BitmapFactory.Options(); size.inJustDecodeBounds = true;
+
+    static Bitmap decode(byte[] data) { return decode(data, 1920); }
+
+    static Bitmap decode(byte[] data, int targetWidth) {
+        BitmapFactory.Options size = new BitmapFactory.Options();
+        size.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(data, 0, data.length, size);
-        if (size.outWidth <= 0 || size.outHeight <= 0 || (long)size.outWidth * size.outHeight > 32_000_000) return null;
-        BitmapFactory.Options options = new BitmapFactory.Options(); options.inSampleSize = 1;
-        while (size.outWidth / options.inSampleSize > 1920 || size.outHeight / options.inSampleSize > 1080) options.inSampleSize *= 2;
-        return BitmapFactory.decodeByteArray(data, 0, data.length, options);
+        if (size.outWidth <= 0 || size.outHeight <= 0 || (long) size.outWidth * size.outHeight > 32_000_000) return null;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = 1;
+        while (size.outWidth / options.inSampleSize > 1920 || size.outHeight / options.inSampleSize > 1080
+                || size.outWidth / (options.inSampleSize * 2) >= targetWidth) {
+            options.inSampleSize *= 2;
+        }
+        Bitmap decoded = BitmapFactory.decodeByteArray(data, 0, data.length, options);
+        if (decoded == null || decoded.getWidth() <= targetWidth) return decoded;
+        int height = Math.max(1, Math.round(decoded.getHeight() * targetWidth / (float) decoded.getWidth()));
+        Bitmap result = Bitmap.createScaledBitmap(decoded, targetWidth, height, true);
+        if (decoded != result) decoded.recycle();
+        return result;
     }
+
     static File cacheFile(File directory, String key) {
         try {
-            byte[] hash = MessageDigest.getInstance("SHA-256").digest(key.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            StringBuilder name = new StringBuilder();
-            for (byte b : hash) name.append(String.format(java.util.Locale.ROOT, "%02x", b & 255));
-            return new File(directory, name + ".img");
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));
+            StringBuilder name = new StringBuilder(hash.length * 2 + 4);
+            for (byte value : hash) name.append(Character.forDigit((value >>> 4) & 15, 16))
+                    .append(Character.forDigit(value & 15, 16));
+            return new File(directory, name.append(".img").toString());
         } catch (java.security.NoSuchAlgorithmException error) { throw new AssertionError(error); }
     }
-    private Bitmap readCache(File file) {
+
+    private Bitmap readCache(File file, int width) {
         if (!file.isFile() || System.currentTimeMillis() - file.lastModified() > MAX_AGE || file.length() > MAX_IMAGE) return null;
-        try { return decode(java.nio.file.Files.readAllBytes(file.toPath())); }
+        try { return decode(Files.readAllBytes(file.toPath()), width); }
         catch (IOException ignored) { return null; }
     }
-    private synchronized void writeCache(File file, byte[] data) {
-        File directory = file.getParentFile();
-        if (!directory.isDirectory() && !directory.mkdirs()) return;
-        File pending = new File(directory, file.getName() + ".tmp");
-        try {
-            try (FileOutputStream stream = new FileOutputStream(pending)) { stream.write(data); }
-            if (!pending.renameTo(file)) pending.delete();
-            File[] files = directory.listFiles((dir, name) -> name.endsWith(".img"));
-            if (files == null) return;
-            Arrays.sort(files, Comparator.comparingLong(File::lastModified));
-            long total = 0; for (File item : files) total += item.length();
-            for (File item : files) {
-                long length = item.length();
-                if (total > MAX_DISK && item.delete()) total -= length;
-            }
-        } catch (IOException ignored) { pending.delete(); }
+
+    private void writeCache(File file, byte[] data) {
+        synchronized (DISK_LOCK) {
+            File directory = file.getParentFile();
+            if (!directory.isDirectory() && !directory.mkdirs()) return;
+            File pending = new File(directory, file.getName() + ".tmp");
+            try {
+                try (FileOutputStream stream = new FileOutputStream(pending)) { stream.write(data); }
+                if (!pending.renameTo(file)) pending.delete();
+                File[] files = directory.listFiles((dir, name) -> name.endsWith(".img"));
+                if (files == null) return;
+                Arrays.sort(files, Comparator.comparingLong(File::lastModified));
+                long total = 0;
+                for (File item : files) total += item.length();
+                for (File item : files) {
+                    long length = item.length();
+                    if (total > MAX_DISK && item.delete()) total -= length;
+                }
+            } catch (IOException ignored) { pending.delete(); }
+        }
     }
-    void close() { closed = true; workers.shutdownNow(); main.removeCallbacksAndMessages(null); cache.evictAll(); }
+
+    void close() {
+        closed = true;
+        pause();
+        targets.clear();
+        workers.shutdownNow();
+    }
 }

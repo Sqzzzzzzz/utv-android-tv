@@ -39,6 +39,15 @@ public final class NetworkDiagnosticsTest {
         assertTrue(NetworkDiagnostics.playbackSummary(
                 new HttpStatusException("Forbidden", 403, "https://www.u-tv.ru/")).contains("ограничил"));
     }
+    @Test public void transportTimeoutRetriesButCancellationAndUrlRejectionsDoNot() {
+        assertEquals("TIMEOUT", NetworkDiagnostics.code(new java.io.InterruptedIOException("timeout")));
+        assertEquals("LOAD_ERROR", NetworkDiagnostics.code(new java.io.InterruptedIOException("Canceled")));
+        androidx.media3.common.PlaybackException rejection = new androidx.media3.common.PlaybackException(
+                "redirect", new HttpRequests.RejectedUrlException(),
+                androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED);
+        assertEquals("URL_REJECTED", NetworkDiagnostics.code(rejection));
+        assertFalse(NetworkDiagnostics.canRetryPlayback(rejection));
+    }
     @Test public void emptyCatalogShowsActualErrorCodeAndSavesDetailsForTheTv() {
         RuntimeEnvironment.getApplication().getSharedPreferences("watch",Context.MODE_PRIVATE).edit().clear().commit();
         ActivityController<MainActivity> c=Robolectric.buildActivity(MainActivity.class);

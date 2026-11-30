@@ -3,8 +3,8 @@ package dev.mark.utvremote;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.graphics.Typeface;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.*;
@@ -19,6 +19,9 @@ public final class MainActivity extends Activity {
     private final ExecutorService network = Executors.newSingleThreadExecutor();
     private final CatalogRepository repository = new CatalogRepository();
     private final PosterLoader posters = new PosterLoader();
+    private HttpRequests catalogRequest;
+    private long lastCatalogLoad;
+    private boolean stopped;
     private final List<CatalogRepository.Episode> episodes = new ArrayList<>();
     private final List<View> cards = new ArrayList<>();
     private SharedPreferences prefs;
@@ -26,9 +29,12 @@ public final class MainActivity extends Activity {
     private Show show;
     private LinearLayout seasons, grid;
     private TextView subtitle, footer;
-    private Button resume, refresh;
+    private Button resume, refresh, settings;
     private ScrollView scroll;
+    private HorizontalScrollView seasonBar;
     private int selectedSeason, seasonFocusId;
+    private boolean requestingFocus;
+    private boolean userNavigated;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state); TvUi.fullscreen(this);
@@ -37,7 +43,7 @@ public final class MainActivity extends Activity {
         show = Show.fromSlug(getIntent().getStringExtra("show"));
         if (show == null) show = Show.MAMA;
         selectedSeason = prefs.getInt(show.key("selectedSeason"), 0);
-        buildScreen(); restoreCatalog(); loadCatalog();
+        buildScreen(); restoreCatalog();
     }
     private int dp(float v) { return TvUi.dp(this, v); }
     private LinearLayout row() {
@@ -57,13 +63,20 @@ public final class MainActivity extends Activity {
         TextView brand = TvUi.text(this, "", 21, TvUi.TEXT); TvUi.bold(brand);
         brand.setPadding(dp(12), 0, 0, 0);
         header.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
-        Button nav = TvUi.button(this, "Настройки");
-        nav.setOnClickListener(v -> startActivity(new Intent(this, SettingsActivity.class)));
-        header.addView(nav, new LinearLayout.LayoutParams(dp(148), dp(38)));
-        header.addView(TvUi.text(this, "u-tv.ru", 13, TvUi.MUTED));
+        settings = TvUi.button(this, "Настройки");
+        settings.setOnClickListener(v -> startActivity(new Intent(this, SettingsActivity.class)));
+        header.addView(settings, new LinearLayout.LayoutParams(dp(148), dp(38)));
+        TextView site = TvUi.text(this, "u-tv.ru", 13, TvUi.MUTED); site.setPadding(dp(16), 0, 0, 0);
+        header.addView(site);
         root.addView(header, new LinearLayout.LayoutParams(-1, dp(40)));
         View divider = new View(this); divider.setBackgroundColor(TvUi.PANEL);
         root.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+        // The show banner and season tabs scroll with the episodes, so a 540dp TV keeps more than one row on screen.
+        scroll = new PageScroll(); scroll.setFillViewport(true);
+        scroll.setClipToPadding(false); scroll.setVerticalScrollBarEnabled(false); scroll.setFocusable(false);
+        LinearLayout page = column(); page.setClipChildren(false); page.setClipToPadding(false);
+        scroll.addView(page, new ScrollView.LayoutParams(-1, -2));
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout hero = row(); hero.setGravity(Gravity.CENTER_VERTICAL);
         hero.setPadding(dp(16), dp(12), dp(16), dp(12));
         android.graphics.drawable.GradientDrawable heroBackground = new android.graphics.drawable.GradientDrawable(
@@ -89,58 +102,80 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams refreshLp = new LinearLayout.LayoutParams(dp(218), dp(40));
         refreshLp.topMargin = dp(6); actions.addView(refresh, refreshLp); hero.addView(actions);
         LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(-1, dp(116));
-        heroLp.topMargin = dp(8); heroLp.bottomMargin = dp(10); root.addView(hero, heroLp);
-        HorizontalScrollView seasonScroll = new HorizontalScrollView(this);
-        seasonScroll.setHorizontalScrollBarEnabled(false); seasonScroll.setClipToPadding(false);
+        heroLp.topMargin = dp(8); heroLp.bottomMargin = dp(10); page.addView(hero, heroLp);
+        seasonBar = new HorizontalScrollView(this);
+        seasonBar.setHorizontalScrollBarEnabled(false); seasonBar.setClipToPadding(false);
         seasons = row(); seasons.setPadding(dp(2), dp(2), dp(2), dp(2));
-        seasonScroll.addView(seasons);
-        root.addView(seasonScroll, new LinearLayout.LayoutParams(-1, dp(46)));
+        seasonBar.addView(seasons);
+        page.addView(seasonBar, new LinearLayout.LayoutParams(-1, dp(46)));
         TextView episodesLabel = TvUi.text(this, "Все выпуски", 16, TvUi.TEXT); TvUi.bold(episodesLabel);
         episodesLabel.setGravity(Gravity.CENTER_VERTICAL);
-        root.addView(episodesLabel, new LinearLayout.LayoutParams(-1, dp(25)));
-        scroll = new ScrollView(this); scroll.setFillViewport(true);
-        scroll.setClipToPadding(false); scroll.setPadding(dp(3), dp(12), dp(3), dp(4));
-        scroll.setVerticalScrollBarEnabled(false); scroll.setFocusable(false);
+        page.addView(episodesLabel, new LinearLayout.LayoutParams(-1, dp(25)));
         grid = column(); grid.setClipChildren(false); grid.setClipToPadding(false);
-        scroll.addView(grid, new ScrollView.LayoutParams(-1, -2));
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        grid.setPadding(dp(3), dp(12), dp(3), dp(4));
+        page.addView(grid, new LinearLayout.LayoutParams(-1, -2));
         footer = TvUi.text(this, NAV_HINT, 12, TvUi.MUTED);
         footer.setGravity(Gravity.CENTER_VERTICAL); footer.setSingleLine(true);
         root.addView(footer, new LinearLayout.LayoutParams(-1, dp(27)));
         setContentView(root); refresh.requestFocus(); updateResume();
+        getWindow().getDecorView().getViewTreeObserver().addOnGlobalFocusChangeListener((oldFocus, newFocus) -> {
+            if (!requestingFocus && oldFocus != null && newFocus != null && newFocus != refresh) userNavigated = true;
+        });
     }
     private void loadCatalog() {
-        if (!refresh.isEnabled()) return;
-        refresh.setEnabled(false); refresh.setAlpha(.5f);
+        if (catalogRequest != null || !refresh.isEnabled()) return;
+        HttpRequests request = new HttpRequests();
+        catalogRequest = request;
+        refresh.setAlpha(.5f);
         footer.setText("Получаем свежий список выпусков…");
         network.execute(() -> {
             try {
-                List<CatalogRepository.Episode> loaded = repository.loadCatalog(show);
-                runOnUiThread(() -> {
-                    if (isDestroyed()) return;
-                    watch.catalogUpdated(show, loaded);
-                    episodes.clear(); episodes.addAll(loaded); saveCatalog(); renderCatalog();
-                    refresh.setEnabled(true); refresh.setAlpha(1f);
-                    footer.setText(NAV_HINT);
-                });
+                List<CatalogRepository.Episode> loaded = repository.loadCatalog(show, request);
+                runOnUiThread(() -> applyCatalog(request, loaded));
             } catch (Exception ex) {
-                android.util.Log.w("UTVRemote", "Catalogue load failed", ex);
+                if (request.isCancelled()) return;
                 runOnUiThread(() -> {
-                    if (isDestroyed()) return;
+                    if (!finishLoad(request)) return;
                     showLoadFailure(ex);
                     if (episodes.isEmpty() || getWindow().getDecorView().findFocus() == null) refresh.requestFocus();
                 });
             }
         });
     }
+    private boolean finishLoad(HttpRequests request) {
+        if (request == null || request != catalogRequest || isDestroyed() || isFinishing()) return false;
+        catalogRequest = null;
+        refresh.setAlpha(1f);
+        return true;
+    }
+    private void applyCatalog(HttpRequests request, List<CatalogRepository.Episode> loaded) {
+        if (!finishLoad(request)) return;
+        lastCatalogLoad = SystemClock.elapsedRealtime();
+        loaded = CatalogRepository.retainSavedUrls(loaded, episodes, show);
+        boolean changed = !episodes.equals(loaded);
+        if (changed || !prefs.getBoolean(show.key("knownInitialized"), false)) {
+            watch.catalogUpdated(show, loaded);
+            if (changed) {
+                episodes.clear();
+                episodes.addAll(loaded);
+                saveCatalog();
+                renderCatalog(true);
+            }
+        }
+        footer.setText(NAV_HINT);
+    }
+
     private void showLoadFailure(Exception error) {
-        refresh.setEnabled(true); refresh.setAlpha(1f);
+        refresh.setAlpha(1f);
         NetworkDiagnostics.save(this, "Каталог: " + show.title, error);
         String code = NetworkDiagnostics.code(error);
         footer.setText((episodes.isEmpty() ? "" : "Сохранённый каталог · ") + NetworkDiagnostics.summary(error));
         if (episodes.isEmpty()) subtitle.setText("Ошибка загрузки · " + code);
     }
     private void renderCatalog() {
+        renderCatalog(false);
+    }
+    private void renderCatalog(boolean afterRefresh) {
         View focused = getWindow().getDecorView().findFocus();
         boolean hadCards = !cards.isEmpty();
         String focusedEpisode = focused != null && focused.getTag() instanceof CatalogRepository.Episode
@@ -170,7 +205,8 @@ public final class MainActivity extends Activity {
         subtitle.setText(quantity(numbers.size(), "сезон", "сезона", "сезонов") + " · "
                 + quantity(episodes.size(), "серия", "серии", "серий") + " · 16+");
         renderEpisodes();
-        if (hadCards && (focused == resume || focused == refresh)) { focused.requestFocus(); return; }
+        if (focused == settings || focused == resume || (hadCards && focused == refresh)
+                || (afterRefresh && userNavigated && focused == refresh)) { focused.requestFocus(); return; }
         for (View card : cards) if (((CatalogRepository.Episode) card.getTag()).url.equals(focusedEpisode)) {
             focusCard(card); return;
         }
@@ -181,16 +217,21 @@ public final class MainActivity extends Activity {
         if (!cards.isEmpty()) focusCard(cards.get(0));
     }
     private void focusCard(View card) {
-        // Newly replaced rows may not have bounds until the next layout pass.
-        if (!card.requestFocus()) card.post(card::requestFocus);
+        requestingFocus = true;
+        boolean focused = card.requestFocus();
+        requestingFocus = false;
+        if (!focused) card.post(() -> {
+            if (card.isAttachedToWindow() && getWindow().getDecorView().findFocus() == null) card.requestFocus();
+        });
     }
     private void renderEpisodes() {
         posters.newBatch(); grid.removeAllViews(); cards.clear(); scroll.scrollTo(0, 0);
         List<CatalogRepository.Episode> visible = new ArrayList<>();
         for (CatalogRepository.Episode e : episodes) if (e.season == selectedSeason) visible.add(e);
         LinearLayout line = null;
-        int cardWidth = (getResources().getDisplayMetrics().widthPixels - dp(70) - dp(28)) / 3;
-        int imageHeight = Math.round((cardWidth - dp(8)) * 9f / 16f);
+        int availableWidth = getResources().getDisplayMetrics().widthPixels - dp(70) - dp(28);
+        int cardWidth = Math.max(dp(16), availableWidth / 3);
+        int imageHeight = Math.round(Math.max(1, cardWidth - dp(8)) * 9f / 16f);
         for (int index = 0; index < visible.size(); index++) {
             CatalogRepository.Episode episode = visible.get(index);
             if (index % 3 == 0) {
@@ -216,14 +257,12 @@ public final class MainActivity extends Activity {
             play.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             FrameLayout.LayoutParams playLp = new FrameLayout.LayoutParams(dp(30), dp(30), Gravity.BOTTOM | Gravity.RIGHT);
             playLp.rightMargin = dp(8); playLp.bottomMargin = dp(8); picture.addView(play, playLp);
-            card.addView(picture, new LinearLayout.LayoutParams(-1, imageHeight)); posters.load(episode.image, episode.url, poster);
+            card.addView(picture, new LinearLayout.LayoutParams(-1, imageHeight));
+            posters.load(episode.image, episode.url, poster, cardWidth - dp(8));
             TextView name = TvUi.text(this, "Серия " + episode.number, 19, TvUi.TEXT);
             TvUi.bold(name); name.setPadding(dp(10), dp(8), dp(10), 0);
             card.addView(name);
-            long position = prefs.getLong("position:" + episode.url, 0);
-            String detail = position > 5000 ? "Продолжить с " + PlaybackActivity.time(position) : episode.duration;
-            TextView meta = TvUi.text(this, detail.isEmpty() ? "Смотреть выпуск" : detail, 13,
-                    position > 5000 ? TvUi.ACCENT : TvUi.MUTED);
+            TextView meta = TvUi.text(this, "", 13, TvUi.MUTED);
             meta.setPadding(dp(10), dp(2), dp(10), 0); card.addView(meta);
             card.setOnClickListener(v -> play(episode));
             card.setOnLongClickListener(v -> { episodeActions(episode, card); return true; });
@@ -277,7 +316,33 @@ public final class MainActivity extends Activity {
     private void updateResume() {
         String url = watch.resumeUrl(show);
         resume.setVisibility(url.isEmpty() ? View.GONE : View.VISIBLE);
-        if (!url.isEmpty()) resume.setText("Продолжить · " + PlaybackActivity.time(prefs.getLong("position:" + url, 0)));
+        if (url.isEmpty()) return;
+        long position = prefs.getLong("position:" + url, 0);
+        if (position > 0) { resume.setText("Продолжить · " + PlaybackActivity.time(position)); return; }
+        // After a watched episode the resume target is the next one; "0:00" would hide which episode that is.
+        String label = "Следующая серия";
+        for (CatalogRepository.Episode e : episodes) if (e.url.equals(url)) { label = "Смотреть · " + e.number + " серия"; break; }
+        resume.setText(label);
+    }
+    /** Remote focus aligns rows: the banner returns above the first row and scrolls away below it. */
+    private final class PageScroll extends ScrollView {
+        PageScroll() { super(MainActivity.this); }
+        @Override protected int computeScrollDeltaToGetChildRectOnScreen(android.graphics.Rect rect) {
+            if (getChildCount() == 0 || grid == null) return super.computeScrollDeltaToGetChildRectOnScreen(rect);
+            int target = 0;
+            if (rect.top >= grid.getTop()) {
+                int y = rect.top - grid.getTop();
+                target = rect.top - dp(10);
+                for (int i = 0; i < grid.getChildCount(); i++) {
+                    View line = grid.getChildAt(i);
+                    if (y >= line.getBottom()) continue;
+                    target = i == 0 ? seasonBar.getTop() - dp(6) :grid.getTop() + line.getTop() - dp(10);
+                    break;
+                }
+            }
+            int max = Math.max(0, getChildAt(0).getHeight() - (getHeight() - getPaddingTop() - getPaddingBottom()));
+            return Math.max(0, Math.min(max, target)) - getScrollY();
+        }
     }
     private void updateCard(View view) {
         CatalogRepository.Episode e = (CatalogRepository.Episode) view.getTag();
@@ -316,21 +381,29 @@ public final class MainActivity extends Activity {
         } catch (Exception ignored) { }
     }
     private void restoreCatalog() {
-        try {
-            JSONArray array = new JSONArray(prefs.getString(show.key("catalog"), "[]"));
-            for (int i = 0; i < array.length(); i++) {
-                JSONObject e = array.getJSONObject(i);
-                if (Show.fromUrl(e.getString("u")) == show) episodes.add(new CatalogRepository.Episode(
-                        e.getInt("s"), e.getInt("n"), e.getString("u"), e.optString("i"), e.optString("d"), e.optString("t")));
-            }
-            if (!episodes.isEmpty()) renderCatalog();
-        } catch (Exception ignored) { episodes.clear(); }
+        episodes.addAll(watch.cachedCatalog(show));
+        if (!episodes.isEmpty()) renderCatalog();
     }
     @Override protected void onResume() {
         super.onResume(); TvUi.fullscreen(this);
         if (prefs == null) return;
         updateResume();
         for (View view : cards) updateCard(view);
+        if (stopped) posters.resume();
+        stopped = false;
+        if (lastCatalogLoad == 0 || SystemClock.elapsedRealtime() - lastCatalogLoad >= 5 * 60 * 1000L) loadCatalog();
+    }
+
+    @Override protected void onStop() {
+        stopped = true;
+        if (catalogRequest != null) {
+            catalogRequest.cancel();
+            catalogRequest = null;
+            refresh.setAlpha(1f);
+            footer.setText(NAV_HINT);
+        }
+        posters.pause();
+        super.onStop();
     }
 
     @Override protected void onDestroy() { posters.close(); network.shutdownNow(); super.onDestroy(); }

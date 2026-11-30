@@ -10,7 +10,14 @@ final class PlayerTimeline extends View {
     private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
     private long position,duration;
     PlayerTimeline(Context context){super(context);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);}
-    void update(long position,long duration){this.duration=Math.max(0,duration);this.position=Math.max(0,Math.min(position,this.duration));invalidate();}
+    void update(long position, long duration) {
+        long time = Math.max(0, duration);
+        long point = Math.max(0, Math.min(position, time));
+        if (time == this.duration && point == this.position) return;
+        this.duration = time;
+        this.position = point;
+        invalidate();
+    }
     float markerX(){float inset=TvUi.dp(getContext(),7);return inset+(getWidth()-2*inset)*(duration>0?position/(float)duration:0);}
     @Override protected void onDraw(Canvas canvas){
         super.onDraw(canvas);float inset=TvUi.dp(getContext(),7), y=getHeight()/2f;

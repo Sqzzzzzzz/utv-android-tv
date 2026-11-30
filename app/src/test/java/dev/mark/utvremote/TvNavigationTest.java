@@ -116,6 +116,66 @@ public final class TvNavigationTest {
             assertSame(items.get(7), items.get(5).focusSearch(View.FOCUS_DOWN));
         } finally { controller.pause().stop().destroy(); }
     }
+    private void settle(View root) {
+        root.measure(View.MeasureSpec.makeMeasureSpec(960, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(540, View.MeasureSpec.EXACTLY));
+        root.layout(0, 0, 960, 540);
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+    }
+    private android.graphics.Rect onPage(android.widget.ScrollView page, View view) {
+        android.graphics.Rect rect = new android.graphics.Rect(); view.getDrawingRect(rect);
+        ((ViewGroup) page.getChildAt(0)).offsetDescendantRectToMyCoords(view, rect); return rect;
+    }
+    @Test public void showBannerScrollsAwayForLowerRowsAndReturnsAboveTheFirstRow() throws Exception {
+        ActivityController<MainActivity> controller = create();
+        try {
+            MainActivity activity = controller.get(); View root = activity.getWindow().getDecorView();
+            android.widget.ScrollView page = ReflectionHelpers.getField(activity, "scroll");
+            View banner = ((ViewGroup) page.getChildAt(0)).getChildAt(0);
+            List<View> items = cards(root);
+            assertTrue(items.get(3).requestFocus()); settle(root);
+            android.graphics.Rect card = onPage(page, items.get(3));
+            assertTrue(page.getScrollY() >= banner.getBottom());
+            assertTrue(card.top >= page.getScrollY());
+            assertTrue(card.bottom <= page.getScrollY() + page.getHeight());
+            assertTrue(items.get(0).requestFocus()); settle(root);
+            View seasonBar = ReflectionHelpers.getField(activity, "seasonBar");
+            assertEquals(Math.min(seasonBar.getTop() - 6, page.getChildAt(0).getHeight() - page.getHeight()), page.getScrollY());
+            assertTrue(onPage(page, items.get(0)).bottom <= page.getScrollY() + page.getHeight());
+            Button refresh = ReflectionHelpers.getField(activity, "refresh");
+            assertTrue(refresh.requestFocus()); settle(root);
+            assertEquals(0, page.getScrollY());
+        } finally { controller.pause().stop().destroy(); }
+    }
+    @Test public void resumeAfterWatchedEpisodeNamesTheNextEpisodeInsteadOfZeroTime() throws Exception {
+        ActivityController<MainActivity> controller = create();
+        try {
+            MainActivity activity = controller.get(); View root = activity.getWindow().getDecorView();
+            List<View> items = cards(root);
+            CatalogRepository.Episode first = (CatalogRepository.Episode) items.get(0).getTag();
+            CatalogRepository.Episode second = (CatalogRepository.Episode) items.get(1).getTag();
+            activity.getSharedPreferences("watch", Context.MODE_PRIVATE).edit().putString("lastUrl", first.url)
+                    .putBoolean("watched:" + first.url, true).commit();
+            controller.pause().resume();
+            assertNotNull(button(root, "Смотреть · " + second.number + " серия"));
+            assertNull(button(root, "Продолжить · 0:00"));
+        } finally { controller.pause().stop().destroy(); }
+    }
+    @Test public void unchangedRefreshKeepsCardAndFocusWithoutRestartingItsPosterLoad() throws Exception {
+        ActivityController<MainActivity> controller = create();
+        try {
+            MainActivity activity = controller.get();
+            View card = cards(activity.getWindow().getDecorView()).get(3);
+            assertTrue(card.requestFocus());
+            HttpRequests request = ReflectionHelpers.getField(activity, "catalogRequest");
+            List<CatalogRepository.Episode> saved = ReflectionHelpers.<WatchState>getField(activity, "watch").cachedCatalog(Show.MAMA);
+            ReflectionHelpers.callInstanceMethod(activity, "applyCatalog",
+                    ReflectionHelpers.ClassParameter.from(HttpRequests.class, request),
+                    ReflectionHelpers.ClassParameter.from(List.class, saved));
+            assertSame(card, activity.getWindow().getDecorView().findFocus());
+            assertSame(card, cards(activity.getWindow().getDecorView()).get(3));
+        } finally { controller.pause().stop().destroy(); }
+    }
     @Test public void secondShowKeepsItsSeasonAndResumeHistorySeparate() throws Exception {
         ActivityController<MainActivity> controller = create(Show.MAMENKIN);
         try {

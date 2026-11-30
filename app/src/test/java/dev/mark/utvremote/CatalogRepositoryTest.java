@@ -46,6 +46,34 @@ public final class CatalogRepositoryTest {
                 "<a href='/shows/mama-v-16/episodes/1/'>1 сезон 2 серия</a>", BASE));
         assertEquals(1, e.size()); assertEquals("", e.get(0).image); assertEquals("", e.get(0).duration);
     }
+    @Test public void aliasesAndDuplicateSlotsCannotInflateCatalogCounts() throws Exception {
+        String html = card(1, 1, "101") + card(1, 1, "102")
+                + "<a href='episodes/101?ref=home#player'>1 сезон 1 серия</a>"
+                + "<a href='episodes/103/'>99999999999999 сезон 2 серия</a>"
+                + "<a href='episodes/104/'>0 сезон 2 серия</a>"
+                + "<div data-season='1' data-total='2' data-tab='season-1'></div>";
+        org.jsoup.nodes.Document page = Jsoup.parse(html, BASE);
+        List<CatalogRepository.Episode> episodes = CatalogRepository.parseCatalog(page);
+        assertEquals(1, episodes.size());
+        assertEquals(BASE + "episodes/101/", episodes.get(0).url);
+        assertThrows(CatalogRepository.CatalogException.class, () -> CatalogRepository.validateCatalog(page, Show.MAMA));
+    }
+
+    @Test public void relativeEpisodeLinksKeepTheirQueriesAndUntrustedCredentialsAreRejected() {
+        String html = "<a href='episodes/42?ref=home#player'>2 сезон 1 серия</a>"
+                + "<a href='https://user@www.u-tv.ru/shows/mama-v-16/episodes/43/'>2 сезон 2 серия</a>";
+        List<CatalogRepository.Episode> episodes = CatalogRepository.parseCatalog(Jsoup.parse(html, BASE));
+        assertEquals(1, episodes.size());
+        assertEquals(BASE + "episodes/42?ref=home", episodes.get(0).url);
+    }
+
+    @Test public void changedCatalogLinkKeepsTheSavedHistoryKey() {
+        CatalogRepository.Episode old = new CatalogRepository.Episode(2, 1, BASE + "episodes/42?ref=old#player", "", "", "");
+        CatalogRepository.Episode fresh = new CatalogRepository.Episode(2, 1, BASE + "episodes/42/", "poster", "60 мин", "");
+        CatalogRepository.Episode result = CatalogRepository.retainSavedUrls(List.of(fresh), List.of(old), Show.MAMA).get(0);
+        assertEquals(old.url, result.url);
+        assertEquals(fresh.image, result.image);
+    }
     @Test public void streamIsReadFromConfigurationAndKeepsQueryParameters() throws Exception {
         String expected = "https://cdn.media1.ru/videos/example/master.m3u8?token=abc&quality=auto";
         assertEquals(expected, CatalogRepository.parseStream("options.multisources=[{\"source\":\"" + expected + "\"}];"));

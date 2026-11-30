@@ -2,10 +2,14 @@ package dev.mark.utvremote;
 
 import org.json.JSONObject;
 import java.io.*;
-import java.net.*;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.ResponseBody;
 
 /** HTTPS release manifest and bounded downloads; package/signature checks happen before install. */
 class UpdateRepository {
@@ -16,6 +20,12 @@ class UpdateRepository {
     }
     interface Progress { void onProgress(long bytes, long total); }
     static final int MAX_APK = 50 * 1024 * 1024;
+    private volatile HttpRequests requests = new HttpRequests();
+
+    private static final class Clients {
+        static final OkHttpClient DOWNLOAD = HttpRequests.client(HttpRequests::https, 10, 20, 120);
+        static final OkHttpClient CHECK = DOWNLOAD.newBuilder().callTimeout(15, TimeUnit.SECONDS).build();
+    }
     static final class Release {
         final int code;
         final String name, url, sha256, notes;
@@ -24,58 +34,61 @@ class UpdateRepository {
         }
     }
     static boolean https(String value) {
-        try {
-            URI u = URI.create(value);
-            return "https".equals(u.getScheme()) && u.getHost() != null && u.getUserInfo() == null
-                    && (u.getPort() == -1 || u.getPort() == 443) && u.getFragment() == null;
-        } catch (Exception e) { return false; }
+        try { return HttpRequests.https(URI.create(value)); }
+        catch (IllegalArgumentException ignored) { return false; }
     }
     static Release parse(String text) throws IOException {
         try {
             JSONObject json = new JSONObject(text);
-            int code = json.getInt("versionCode"); String name = json.getString("versionName");
+            Object version = json.get("versionCode");
+            if (!(version instanceof Integer)) throw new IOException("Некорректный номер обновления.");
+            int code = (Integer) version;
+            String name = json.getString("versionName");
             String url = json.getString("apkUrl"), sha = json.getString("sha256").toLowerCase(Locale.ROOT);
             if (code <= 0 || name.trim().isEmpty() || name.length() > 80 || !https(url) || !sha.matches("[0-9a-f]{64}")) throw new IOException("Некорректные сведения об обновлении.");
-            return new Release(code, name, url, sha, json.optString("notes").substring(0, Math.min(3000, json.optString("notes").length())));
+            String notes = json.optString("notes");
+            return new Release(code, name, url, sha, notes.substring(0, Math.min(3000, notes.length())));
         } catch (org.json.JSONException ex) { throw new IOException("Источник не выдал сведения об обновлении.", ex); }
     }
-    private HttpURLConnection connect(String url) throws IOException {
-        for (int redirects = 0; redirects < 6; redirects++) {
-            if (!https(url)) throw new IOException("Источник обновления должен использовать HTTPS.");
-            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-            c.setInstanceFollowRedirects(false); c.setConnectTimeout(15000); c.setReadTimeout(20000);
-            c.setRequestProperty("User-Agent", "UTV-update/0.6");
-            c.setRequestProperty("Cache-Control", "no-cache");
-            int status;
-            try { status = c.getResponseCode(); } catch (IOException ex) { c.disconnect(); throw ex; }
-            if (status == 200) return c;
-            String target = c.getHeaderField("Location"); c.disconnect();
-            if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && target != null) {
-                url = new URL(new URL(url), target).toString(); continue;
-            }
-            throw new IOException("Сервер обновлений недоступен (" + status + ").");
-        }
-        throw new IOException("Слишком много перенаправлений источника обновления.");
+    private <T> T receive(OkHttpClient client, String url, HttpRequests.Reader<T> reader) throws IOException {
+        if (!https(url)) throw new IOException("Источник обновления должен использовать HTTPS.");
+        Request request = new Request.Builder().url(url).header("User-Agent", "UTV-update/0.6")
+                .header("Cache-Control", "no-cache").build();
+        return requests.execute(client, request, response -> {
+            if (response.code() != 200 || response.body() == null)
+                throw new IOException("Сервер обновлений недоступен (" + response.code() + ").");
+            return reader.read(response);
+        });
+    }
+    void cancel() {
+        HttpRequests previous = requests;
+        requests = new HttpRequests();
+        previous.cancel();
     }
     Release check(String url) throws IOException {
-        HttpURLConnection c = connect(url);
-        try (InputStream input = c.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-            copy(input, out, 65536); return parse(out.toString(StandardCharsets.UTF_8.name()));
-        } finally { c.disconnect(); }
+        return receive(Clients.CHECK, url, response -> {
+            try (InputStream input = response.body().byteStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                copy(input, out, 65536);
+                return parse(out.toString(StandardCharsets.UTF_8.name()));
+            }
+        });
     }
     void download(Release release, File target) throws Exception { download(release, target, null); }
     void download(Release release, File target, Progress progress) throws Exception {
         boolean verified = false;
-        HttpURLConnection c = connect(release.url);
         try {
-            long length = c.getContentLengthLong();
-            if (length > MAX_APK) throw new IOException("Файл превышает допустимый размер.");
-            try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(target)) {
-                copy(in, out, MAX_APK, length, progress);
-            }
+            receive(Clients.DOWNLOAD, release.url, response -> {
+                ResponseBody body = response.body();
+                long length = body.contentLength();
+                if (length > MAX_APK) throw new IOException("Файл превышает допустимый размер.");
+                try (InputStream in = body.byteStream(); OutputStream out = new FileOutputStream(target)) {
+                    copy(in, out, MAX_APK, length, progress);
+                }
+                return null;
+            });
             if (!digest(target).equals(release.sha256)) throw new IOException("Файл обновления повреждён. Загрузи его повторно.");
             verified = true;
-        } finally { c.disconnect(); if (!verified) target.delete(); }
+        } finally { if (!verified) target.delete(); }
     }
     static void copy(InputStream in, OutputStream out, long limit) throws IOException {
         copy(in, out, limit, -1, null);

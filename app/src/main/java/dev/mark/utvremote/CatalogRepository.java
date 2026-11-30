@@ -6,11 +6,13 @@ import org.jsoup.nodes.Element;
 
 import java.io.IOException;
 import java.net.URI;
-import java.net.URL;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -20,6 +22,9 @@ public final class CatalogRepository {
     public static final String SHOW_URL = Show.MAMA.url();
     private static final Pattern EPISODE = Pattern.compile("(\\d+)\\s*сезон\\s*(\\d+)\\s*серия", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final Pattern SOURCE = Pattern.compile("[\"'](?:source|src)[\"']\\s*:\\s*[\"']([^\"']+)[\"']");
+    private static final Pattern POSTER_WIDTH = Pattern.compile("@(\\d{1,5})x\\d+_");
+    private static final Pattern SEASON_TAB = Pattern.compile("season-(\\d+)");
+    private static final Comparator<Episode> ORDER = Comparator.comparingInt((Episode e) -> e.season).thenComparingInt(e -> e.number);
 
     public static final class Episode {
         public final int season, number;
@@ -29,25 +34,41 @@ public final class CatalogRepository {
             this.image = image; this.duration = duration; this.detail = detail;
         }
         public String title() { return season + " сезон · " + number + " серия"; }
+        @Override public boolean equals(Object other) {
+            if (!(other instanceof Episode)) return false;
+            Episode e = (Episode) other;
+            return season == e.season && number == e.number && url.equals(e.url)
+                    && image.equals(e.image) && duration.equals(e.duration) && detail.equals(e.detail);
+        }
+        @Override public int hashCode() { return Objects.hash(season, number, url, image, duration, detail); }
     }
 
     public List<Episode> loadCatalog() throws IOException {
         return loadCatalog(Show.MAMA);
     }
     public List<Episode> loadCatalog(Show show) throws IOException {
-        Document page = fetch(show.url());
+        return loadCatalog(show, new HttpRequests());
+    }
+    List<Episode> loadCatalog(Show show, HttpRequests requests) throws IOException {
+        try {
+            return validateCatalog(SiteHttp.fetch(show.url(), requests, "Каталог"), show);
+        } catch (CatalogException first) {
+            if (requests.isCancelled()) throw first;
+            return validateCatalog(SiteHttp.fetch(show.url(), requests, null), show);
+        }
+    }
+    static List<Episode> validateCatalog(Document page, Show show) throws CatalogException {
         List<Episode> result = parseCatalog(page, show);
         if (result.isEmpty()) throw new CatalogException("Не удалось найти серии. Возможно, сайт изменился.");
-        // Refuse a silently truncated season instead of presenting missing episodes as complete.
+        Map<Integer, Integer> counts = new HashMap<>();
+        for (Episode episode : result) counts.merge(episode.season, 1, Integer::sum);
         for (Element season : page.select("[data-season][data-total]")) {
-            String tab = season.attr("data-tab");
-            if (!tab.matches("season-\\d+")) continue;
-            int number = Integer.parseInt(tab.substring(7));
-            int total;
-            try { total = Integer.parseInt(season.attr("data-total")); }
-            catch (NumberFormatException ignored) { continue; }
-            long actual = result.stream().filter(e -> e.season == number).count();
-            if (actual < total) throw new CatalogException("Сайт выдал неполный список " + number + " сезона. Обнови каталог позже.");
+            Matcher tab = SEASON_TAB.matcher(season.attr("data-tab"));
+            if (!tab.matches()) continue;
+            int number = positiveInt(tab.group(1));
+            int total = positiveInt(season.attr("data-total"));
+            if (number > 0 && counts.getOrDefault(number, 0) < total)
+                throw new CatalogException("Сайт выдал неполный список " + number + " сезона. Обнови каталог позже.");
         }
         return result;
     }
@@ -57,30 +78,75 @@ public final class CatalogRepository {
     }
     static List<Episode> parseCatalog(Document page, Show show) {
         List<Episode> result = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        for (Element anchor : page.select("a[href*=" + show.path() + "episodes/]")) {
+        for (Element anchor : page.select("a[href*=\"episodes/\"]")) {
             Element name = anchor.selectFirst(".swiperGroup__name");
             Matcher match = EPISODE.matcher(name != null ? name.text() : anchor.text());
             if (!match.find()) continue;
-            String url = anchor.absUrl("href");
-            if (Show.fromUrl(url) != show || !seen.add(url)) continue;
+            String url = resolveUrl(anchor, "href");
+            String id = show.episodeId(url);
+            if (id == null) continue;
             Element image = anchor.selectFirst("img");
             String poster = posterUrl(image);
             Element duration = anchor.selectFirst(".timeVideo");
-            result.add(new Episode(Integer.parseInt(match.group(1)), Integer.parseInt(match.group(2)),
-                    url, poster, duration == null ? "" : duration.text(), image == null ? "" : image.attr("alt")));
+            result.add(new Episode(positiveInt(match.group(1)), positiveInt(match.group(2)),
+                    url, poster, duration == null ? "" : duration.text(),
+                    image == null ? "" : image.attr("alt")));
         }
-        result.sort(Comparator.comparingInt((Episode e) -> e.season).thenComparingInt(e -> e.number));
+        return orderedUnique(result, show);
+    }
+
+    static List<Episode> orderedUnique(List<Episode> episodes, Show show) {
+        List<Episode> result = new ArrayList<>();
+        Set<String> ids = new HashSet<>();
+        Set<Long> slots = new HashSet<>();
+        for (Episode episode : episodes) {
+            String id = show.episodeId(episode.url);
+            long slot = ((long) episode.season << 32) | episode.number;
+            if (id == null || episode.season < 1 || episode.number < 1 || ids.contains(id) || slots.contains(slot)) continue;
+            ids.add(id);
+            slots.add(slot);
+            result.add(episode);
+        }
+        result.sort(ORDER);
         return result;
+    }
+
+    static List<Episode> retainSavedUrls(List<Episode> loaded, List<Episode> saved, Show show) {
+        Map<String, String> savedUrls = new HashMap<>();
+        for (Episode episode : saved) savedUrls.put(show.episodeId(episode.url), episode.url);
+        List<Episode> result = new ArrayList<>(loaded.size());
+        for (Episode episode : loaded) {
+            String url = savedUrls.getOrDefault(show.episodeId(episode.url), episode.url);
+            result.add(url.equals(episode.url) ? episode : new Episode(episode.season, episode.number, url,
+                    episode.image, episode.duration, episode.detail));
+        }
+        return result;
+    }
+
+    private static int positiveInt(String text) {
+        try { return Math.max(0, Integer.parseInt(text.trim())); }
+        catch (NumberFormatException ignored) { return 0; }
+    }
+
+    private static String resolveUrl(Element element, String attribute) {
+        String value = element.attr(attribute).trim();
+        if (value.isEmpty()) return "";
+        try {
+            URI url = URI.create(element.baseUri()).resolve(value);
+            String address = url.toString();
+            if (url.getRawFragment() != null) return address.substring(0, address.indexOf('#'));
+            return address;
+        }
+        catch (IllegalArgumentException ignored) { return ""; }
     }
 
     /** Use the site's signed responsive image URLs, including its 2x variants. */
     static String posterUrl(Element image) {
         if (image == null) return "";
-        String fallback = image.absUrl("src");
-        if (fallback.isEmpty()) fallback = image.absUrl("data-src");
+        String fallback = resolveUrl(image, "src");
+        if (!isThumbnail(fallback)) fallback = resolveUrl(image, "data-src");
         Element picture = image.closest("picture");
-        String best = fallback;
+        String best = isThumbnail(fallback) ? fallback : "";
         int bestWidth = posterWidth(best);
         if (picture == null) return best;
         for (Element source : picture.select("source[srcset], img[srcset]")) {
@@ -97,23 +163,31 @@ public final class CatalogRepository {
         }
         return best;
     }
+    private static boolean isThumbnail(String url) {
+        try { return isThumbnailUri(URI.create(url)); }
+        catch (IllegalArgumentException ignored) { return false; }
+    }
+    static boolean isThumbnailUri(URI uri) {
+        return HttpRequests.https(uri) && "img.u-tv.ru".equals(uri.getHost()) && HttpRequests.under(uri, "/");
+    }
     private static int posterWidth(String url) {
         try {
             URI uri = URI.create(url);
-            if (!"https".equals(uri.getScheme()) || !"img.u-tv.ru".equals(uri.getHost())
-                    || uri.getUserInfo() != null || (uri.getPort() != -1 && uri.getPort() != 443)) return 0;
-            Matcher size = Pattern.compile("@(\\d{1,5})x\\d+_").matcher(uri.getPath());
+            if (!isThumbnailUri(uri)) return 0;
+            Matcher size = POSTER_WIDTH.matcher(uri.getPath());
             return size.find() ? Integer.parseInt(size.group(1)) : 0;
         } catch (IllegalArgumentException ignored) { return 0; }
     }
 
     public String resolvePoster(String episodeUrl) throws IOException {
-        if (!isSitePage(episodeUrl)) throw new IOException("Неверный адрес серии.");
-        return parsePoster(fetch(parsePlayerUrl(fetch(episodeUrl))));
+        return resolvePoster(episodeUrl, new HttpRequests());
+    }
+    String resolvePoster(String episodeUrl, HttpRequests requests) throws IOException {
+        return parsePoster(loadPlayer(episodeUrl, requests, false));
     }
     static String parsePoster(Document playerPage) throws IOException {
         for (Element meta : playerPage.select("meta[property=og:image], meta[name=og:image]")) {
-            String url = meta.absUrl("content");
+            String url = resolveUrl(meta, "content");
             if (isOriginalPoster(url)) return url;
         }
         throw new IOException("Оригинальная обложка недоступна.");
@@ -121,18 +195,31 @@ public final class CatalogRepository {
 
     static boolean isOriginalPoster(String url) {
         try {
-            URI uri = URI.create(url);
-            return "https".equals(uri.getScheme()) && "cdn.media1.ru".equals(uri.getHost())
-                    && uri.getUserInfo() == null && (uri.getPort() == -1 || uri.getPort() == 443)
-                    && uri.getPath().startsWith("/static/videoplatform/posters/video/");
+            return isOriginalPosterUri(URI.create(url));
         } catch (IllegalArgumentException ignored) { return false; }
+    }
+    static boolean isOriginalPosterUri(URI uri) {
+        return HttpRequests.https(uri) && "cdn.media1.ru".equals(uri.getHost())
+                && HttpRequests.under(uri, "/static/videoplatform/posters/video/");
     }
 
     public String resolveStream(String episodeUrl) throws IOException {
-        if (!isSitePage(episodeUrl)) throw new IOException("Неверный адрес серии.");
-        Document page = SiteHttp.fetchPlaybackPage(new URL(episodeUrl), "Страница выпуска");
-        URL playerUrl = new URL(parsePlayerUrl(page));
-        return parseStream(SiteHttp.fetchPlaybackPage(playerUrl, "Страница видеоплеера").html());
+        return resolveStream(episodeUrl, new HttpRequests());
+    }
+    String resolveStream(String episodeUrl, HttpRequests requests) throws IOException {
+        Document player = loadPlayer(episodeUrl, requests, true);
+        for (Element script : player.select("script:not([src])")) {
+            String stream = findStream(script.data());
+            if (stream != null) return stream;
+        }
+        throw new StreamUnavailableException("В плеере Media1 не найден HLS-поток.");
+    }
+
+    private Document loadPlayer(String episodeUrl, HttpRequests requests, boolean retry) throws IOException {
+        Show show = Show.fromUrl(episodeUrl);
+        if (show == null || show.episodeId(episodeUrl) == null) throw new IOException("Неверный адрес серии.");
+        Document page = SiteHttp.fetch(episodeUrl, requests, retry ? "Страница выпуска" : null);
+        return SiteHttp.fetch(parsePlayerUrl(page), requests, retry ? "Страница видеоплеера" : null);
     }
 
     static String parsePlayerUrl(Document page) throws IOException {
@@ -145,14 +232,15 @@ public final class CatalogRepository {
         // The site's embedded player may be lazy-loaded. Read only trusted Media1 URLs.
         for (Element frame : page.select("iframe[src], iframe[data-src], iframe[data-lazy-src]")) {
             for (String attribute : new String[]{"src", "data-src", "data-lazy-src"}) {
-                String playerUrl = frame.absUrl(attribute);
+                String playerUrl = resolveUrl(frame, attribute);
                 if (isMediaUrl(playerUrl)) return playerUrl;
             }
         }
         for (Element link : page.select(".project__frame a[href]")) {
             try {
-                String host = URI.create(link.absUrl("href")).getHost();
-                if ("www.ivi.ru".equals(host) || "ivi.ru".equals(host))
+                URI uri = URI.create(resolveUrl(link, "href"));
+                String host = uri.getHost();
+                if (HttpRequests.https(uri) && ("www.ivi.ru".equals(host) || "ivi.ru".equals(host)))
                     throw new ExternalVideoException("Этот выпуск на сайте доступен через Иви.\nВстроенное видео пока недоступно.");
             } catch (IllegalArgumentException ignored) { }
         }
@@ -173,28 +261,33 @@ public final class CatalogRepository {
     }
 
     static String parseStream(String playerHtml) throws IOException {
+        String stream = findStream(playerHtml);
+        if (stream != null) return stream;
+        throw new StreamUnavailableException("В плеере Media1 не найден HLS-поток.");
+    }
+    private static String findStream(String playerHtml) {
         Matcher match = SOURCE.matcher(playerHtml);
         while (match.find()) {
             String url = match.group(1).replace("\\/", "/").replace("\\u0026", "&");
             if (isMediaUrl(url) && URI.create(url).getPath().endsWith(".m3u8")) return url;
         }
-        throw new StreamUnavailableException("В плеере Media1 не найден HLS-поток.");
-    }
-
-    private Document fetch(String url) throws IOException {
-        return SiteHttp.fetch(new URL(url));
+        return null;
     }
 
     static boolean isSitePage(String url) {
         return Show.fromUrl(url) != null;
     }
+    static boolean isEpisodePage(String url) {
+        Show show = Show.fromUrl(url);
+        return show != null && show.episodeId(url) != null;
+    }
     static boolean isMediaUrl(String url) {
         try {
-            URI uri = URI.create(url);
-            return "https".equals(uri.getScheme())
-                    && ("cdn.media1.ru".equals(uri.getHost()) || "media.u-tv.ru".equals(uri.getHost()))
-                    && uri.getUserInfo() == null && (uri.getPort() == -1 || uri.getPort() == 443)
-                    && uri.getPath().startsWith("/videos/");
+            return isMediaUri(URI.create(url));
         } catch (IllegalArgumentException ex) { return false; }
+    }
+    static boolean isMediaUri(URI uri) {
+        return HttpRequests.https(uri) && ("cdn.media1.ru".equals(uri.getHost()) || "media.u-tv.ru".equals(uri.getHost()))
+                && HttpRequests.under(uri, "/videos/");
     }
 }

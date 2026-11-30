@@ -33,7 +33,6 @@ final class UpdatePrompt {
     void resume(long now) {
         active = true;
         if (checking || dialog != null || !due(prefs, now)) return;
-        prefs.edit().putLong("lastUpdateAttempt", now).apply();
         final String source = UpdateRepository.source(prefs);
         final int token = ++generation;
         checking = true;
@@ -44,8 +43,10 @@ final class UpdatePrompt {
             activity.runOnUiThread(() -> {
                 if (token != generation) return;
                 checking = false; pending = null;
-                if (!active || activity.isFinishing() || activity.isDestroyed() || result == null
+                if (!active || activity.isFinishing() || activity.isDestroyed()
                         || !prefs.getBoolean("autoCheckUpdates", true) || !source.equals(UpdateRepository.source(prefs))) return;
+                prefs.edit().putLong("lastUpdateAttempt", now).apply();
+                if (result == null) return;
                 try {
                     PackageInfo installed = activity.getPackageManager().getPackageInfo(activity.getPackageName(), 0);
                     long current = Build.VERSION.SDK_INT >= 28 ? installed.getLongVersionCode() : installed.versionCode;
@@ -65,6 +66,7 @@ final class UpdatePrompt {
     void pause() {
         active = false; generation++; checking = false;
         if (pending != null) { pending.cancel(true); pending = null; }
+        repository.cancel();
         if (dialog != null) { dialog.dismiss(); dialog = null; }
     }
 }

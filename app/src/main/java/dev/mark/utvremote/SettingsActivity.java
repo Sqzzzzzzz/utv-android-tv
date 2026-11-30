@@ -54,8 +54,10 @@ public final class SettingsActivity extends Activity {
         autoNext = action("", () -> { prefs.edit().putBoolean("autoNext", !prefs.getBoolean("autoNext", false)).apply(); updateLabels(); });
         delay = action("", () -> {
             int[] seconds = {5, 10, 15, 30}; String[] names = {"5 секунд", "10 секунд", "15 секунд", "30 секунд"};
-            new AlertDialog.Builder(this).setTitle("Пауза перед следующей серией").setItems(names, (d, i) -> {
-                prefs.edit().putInt("nextDelay", seconds[i]).apply(); updateLabels(); }).show();
+            int current = 1; for (int i = 0; i < seconds.length; i++) if (seconds[i] == prefs.getInt("nextDelay", 10)) current = i;
+            new AlertDialog.Builder(this).setTitle("Пауза перед следующей серией").setSingleChoiceItems(names, current, (d, i) -> {
+                prefs.edit().putInt("nextDelay", seconds[i]).apply(); updateLabels(); d.dismiss(); })
+                    .setNegativeButton("Назад", null).show();
         });
         note("Обратный отсчёт можно отменить кнопкой или любым нажатием пульта. При выходе из просмотра автопереход отменяется.");
         try { note("Установлена версия " + getPackageManager().getPackageInfo(getPackageName(), 0).versionName); }
@@ -127,6 +129,10 @@ public final class SettingsActivity extends Activity {
     }
     private File pending() throws IOException {
         File dir = new File(getCacheDir(), "updates"); if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Не удалось подготовить обновление.");
+        long oldest = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1);
+        File[] abandoned = dir.listFiles(file -> file.isFile() && file.getName().startsWith("pending-")
+                && file.getName().endsWith(".apk") && file.lastModified() < oldest);
+        if (abandoned != null) for (File file : abandoned) file.delete();
         // Each worker owns its file; a cancelled Activity cannot corrupt another download.
         return new File(dir, "pending-" + UUID.randomUUID() + ".apk");
     }
@@ -182,13 +188,23 @@ public final class SettingsActivity extends Activity {
     private void recheckAndInstall() {
         File file = verifiedFile; int expectedCode = verifiedCode;
         if (file == null) return;
-        runTask("Проверяем APK…", () -> { validate(file, expectedCode); runOnUiThread(() -> { if (alive()) installWhenResumed = true; }); });
+        runTask("Проверяем APK…", () -> {
+            if (!file.isFile()) {
+                runOnUiThread(() -> { if (alive()) clearMissingApk(); });
+                return;
+            }
+            validate(file, expectedCode);
+            runOnUiThread(() -> { if (alive()) installWhenResumed = true; });
+        });
     }
     private void installValidated() {
         if (!resumed || !alive()) { installWhenResumed = true; return; }
         try {
             File file = verifiedFile;
-            if (file == null || !file.isFile()) throw new IOException("Проверенный APK не найден. Загрузи его повторно.");
+            if (file == null || !file.isFile()) {
+                clearMissingApk();
+                return;
+            }
             if (!getPackageManager().canRequestPackageInstalls()) {
                 status.setText("Разреши установку обновлений для «Ю», затем вернись назад.");
                 startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())), ALLOW_INSTALL); return;
@@ -198,6 +214,12 @@ public final class SettingsActivity extends Activity {
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)); installerOpened = true;
             status.setText("Подтверди обновление в системном окне Android.");
         } catch (Exception e) { status.setText("Не удалось открыть установщик. Можно повторить установку или выбрать APK заново."); }
+    }
+    private void clearMissingApk() {
+        clearVerified();
+        updateLabels();
+        download.setVisibility(release == null ? View.GONE : View.VISIBLE);
+        status.setText("Проверенный APK не найден. Загрузи его повторно.");
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
@@ -244,5 +266,11 @@ public final class SettingsActivity extends Activity {
         super.onSaveInstanceState(state);
         if (verifiedFile != null) { state.putString("verifiedUpdate", verifiedFile.getName()); state.putInt("verifiedCode", verifiedCode); state.putBoolean("installerOpened", installerOpened); }
     }
-    @Override protected void onDestroy() { destroyed = true; network.shutdownNow(); if (isFinishing()) clearVerified(); super.onDestroy(); }
+    @Override protected void onDestroy() {
+        destroyed = true;
+        network.shutdownNow();
+        repository.cancel();
+        if (isFinishing()) clearVerified();
+        super.onDestroy();
+    }
 }

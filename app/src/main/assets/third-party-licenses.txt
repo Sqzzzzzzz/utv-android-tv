@@ -1,6 +1,9 @@
-AndroidX Media3 / ExoPlayer 1.9.4
+AndroidX Media3 / ExoPlayer 1.11.1
 License: Apache License 2.0
 https://developer.android.com/media/media3
+OkHttp 4.12.0 and Okio — Apache License 2.0
+Copyright Square, Inc.
+https://square.github.io/okhttp/
 
 
                                  Apache License
@@ -206,12 +209,12 @@ https://developer.android.com/media/media3
    limitations under the License.
 
 
-jsoup 1.18.3
+jsoup 1.24.1
 https://jsoup.org
 
 The MIT License
 
-Copyright (c) 2009-2024 Jonathan Hedley <https://jsoup.org/>
+Copyright (c) 2009-2026 Jonathan Hedley <https://jsoup.org/>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

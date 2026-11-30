@@ -2,6 +2,7 @@ package dev.mark.utvremote;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
@@ -16,6 +17,8 @@ public final class ShowSelectionActivity extends Activity {
     private final java.util.concurrent.ExecutorService updateNetwork = java.util.concurrent.Executors.newSingleThreadExecutor();
     private UpdatePrompt updatePrompt;
     private final List<View> cards = new ArrayList<>();
+    private SharedPreferences prefs;
+    private WatchState watch;
     private Show selected;
     private ImageView hero;
     private TextView title, episode;
@@ -26,14 +29,16 @@ public final class ShowSelectionActivity extends Activity {
     private int cover(Show show) { return show==Show.MAMA ? R.drawable.hero_mama : R.drawable.hero_mamenkin; }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);TvUi.fullscreen(this);
-        selected=Show.fromSlug(getSharedPreferences("watch",MODE_PRIVATE).getString("selectedShow",""));
+        prefs = getSharedPreferences("watch", MODE_PRIVATE);
+        watch = new WatchState(prefs);
+        selected=Show.fromSlug(prefs.getString("selectedShow",""));
         if(selected==null)selected=Show.MAMA;
         FrameLayout root=new FrameLayout(this);root.setBackgroundColor(0xFF0D0E12);
         hero=new ImageView(this);hero.setScaleType(ImageView.ScaleType.CENTER_CROP);
         hero.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         int screenWidth=getResources().getDisplayMetrics().widthPixels;
         int screenHeight=getResources().getDisplayMetrics().heightPixels;
-        FrameLayout.LayoutParams art=new FrameLayout.LayoutParams(screenWidth,screenHeight,Gravity.TOP|Gravity.RIGHT);
+        FrameLayout.LayoutParams art=new FrameLayout.LayoutParams(-1,-1,Gravity.TOP|Gravity.RIGHT);
         root.addView(hero,art);
         View shade=new View(this);shade.setBackground(fade(GradientDrawable.Orientation.LEFT_RIGHT,0xFF0D0E12,0xB00D0E12,0x200D0E12,0x000D0E12));
         root.addView(shade,new FrameLayout.LayoutParams(-1,-1));
@@ -62,7 +67,7 @@ public final class ShowSelectionActivity extends Activity {
         primary.setTextSize(20);primary.setTextColor(0xFF111218);
         primary.setOnFocusChangeListener((v,focused)->stylePrimary());
         primary.setOnClickListener(v->{
-            WatchState watch=new WatchState(getSharedPreferences("watch",MODE_PRIVATE));String url=watch.resumeUrl(selected);
+            String url=watch.resumeUrl(selected);
             if(url.isEmpty())openShow(selected);
             else startActivity(new Intent(this,PlaybackActivity.class).putExtra("url",url).putExtra("title",watch.title(selected,url)));
         });
@@ -101,7 +106,7 @@ public final class ShowSelectionActivity extends Activity {
     @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
         int key=event.getKeyCode();boolean down=event.getAction()==android.view.KeyEvent.ACTION_DOWN;
         View focused=getWindow().getDecorView().findFocus();
-        if(focused==null)return super.dispatchKeyEvent(event);
+        if(focused==null){cancelPress();return super.dispatchKeyEvent(event);}
         if(key>=android.view.KeyEvent.KEYCODE_DPAD_UP&&key<=android.view.KeyEvent.KEYCODE_DPAD_RIGHT){
             if(down){
                 cancelPress();View next;
@@ -135,12 +140,14 @@ public final class ShowSelectionActivity extends Activity {
         boolean changed=selected!=show;selected=show;
         if(changed||hero.getDrawable()==null)hero.setImageResource(cover(show));
         title.setText(show.title);
-        WatchState watch=new WatchState(getSharedPreferences("watch",MODE_PRIVATE));String url=watch.resumeUrl(show);
+        String url=watch.resumeUrl(show);
         primary.setTag("resume:"+show.slug);primary.setText(url.isEmpty()?"▶ Смотреть":"▶ Продолжить");
-        episode.setText(url.isEmpty()?"":watch.title(show,url).replace(show.title+" · ","")+" · "+PlaybackActivity.time(watch.prefs.getLong("position:"+url,0)));
+        long position=url.isEmpty()?0:watch.prefs.getLong("position:"+url,0);
+        // The next unwatched episode has no saved time; show only its name instead of a misleading "0:00".
+        episode.setText(url.isEmpty()?"":watch.title(show,url).replace(show.title+" · ","")+(position>0?" · "+PlaybackActivity.time(position):""));
         episode.setVisibility(url.isEmpty()?View.GONE:View.VISIBLE);
         primary.setNextFocusDownId(selectedCard().getId());
-        getSharedPreferences("watch",MODE_PRIVATE).edit().putString("selectedShow",show.slug).apply();
+        if (!show.slug.equals(prefs.getString("selectedShow", ""))) prefs.edit().putString("selectedShow",show.slug).apply();
     }
     private void openShow(Show show) {startActivity(new Intent(this,MainActivity.class).putExtra("show",show.slug));}
     @Override protected void onResume() {super.onResume();TvUi.fullscreen(this);if(primary!=null)select(selected);if(updatePrompt!=null)updatePrompt.resume(System.currentTimeMillis());}
