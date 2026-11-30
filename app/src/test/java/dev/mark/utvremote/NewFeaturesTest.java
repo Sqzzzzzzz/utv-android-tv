@@ -102,6 +102,10 @@ public final class NewFeaturesTest {
         } finally {file.delete();}
     }
     @Test public void settingsPersistAutoplayAndFilePickerUsesApkMime() {
+        android.content.pm.ResolveInfo picker=new android.content.pm.ResolveInfo();picker.activityInfo=new android.content.pm.ActivityInfo();
+        picker.activityInfo.packageName="com.android.documentsui";picker.activityInfo.name="com.android.documentsui.Picker";
+        Shadows.shadowOf(org.robolectric.RuntimeEnvironment.getApplication().getPackageManager()).addResolveInfoForIntent(
+                new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/vnd.android.package-archive"),picker);
         ActivityController<SettingsActivity> controller=Robolectric.buildActivity(SettingsActivity.class).setup().visible();
         try {
             View root=controller.get().getWindow().getDecorView();find(root,"Следующая серия · по кнопке").performClick();assertTrue(prefs.getBoolean("autoNext",false));

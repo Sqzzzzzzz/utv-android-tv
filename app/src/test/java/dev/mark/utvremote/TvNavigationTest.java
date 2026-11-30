@@ -147,6 +147,19 @@ public final class TvNavigationTest {
             assertEquals(0, page.getScrollY());
         } finally { controller.pause().stop().destroy(); }
     }
+    @Test public void focusedCardLiftsAndReturnsWhenFocusMoves() throws Exception {
+        ActivityController<MainActivity> controller = create();
+        try {
+            List<View> items = cards(controller.get().getWindow().getDecorView());
+            assertTrue(items.get(1).requestFocus());
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(500));
+            assertEquals(TvUi.FOCUS_SCALE, items.get(1).getScaleX(), 0.001f);
+            assertTrue(items.get(2).requestFocus());
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(500));
+            assertEquals(1f, items.get(1).getScaleX(), 0.001f);
+            assertEquals(TvUi.FOCUS_SCALE, items.get(2).getScaleY(), 0.001f);
+        } finally { controller.pause().stop().destroy(); }
+    }
     @Test public void resumeAfterWatchedEpisodeNamesTheNextEpisodeInsteadOfZeroTime() throws Exception {
         ActivityController<MainActivity> controller = create();
         try {
@@ -157,7 +170,7 @@ public final class TvNavigationTest {
             activity.getSharedPreferences("watch", Context.MODE_PRIVATE).edit().putString("lastUrl", first.url)
                     .putBoolean("watched:" + first.url, true).commit();
             controller.pause().resume();
-            assertNotNull(button(root, "Смотреть · " + second.number + " серия"));
+            assertNotNull(button(root, "▶ " + second.season + " сезон · " + second.number + " серия"));
             assertNull(button(root, "Продолжить · 0:00"));
         } finally { controller.pause().stop().destroy(); }
     }

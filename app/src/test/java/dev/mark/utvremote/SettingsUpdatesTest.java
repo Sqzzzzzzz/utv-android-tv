@@ -64,14 +64,17 @@ public final class SettingsUpdatesTest {
     }
     @Test public void ordinaryManualCheckDoesNotDownloadAndBusyControlsAreDisabled() throws Exception {
         launch(false); assertTrue(queue.tasks.isEmpty());
-        Button check = field("check"); check.performClick();
+        Button check = field("check"); assertTrue(check.requestFocus()); check.performClick();
         ProgressBar progress = ReflectionHelpers.getField(activity, "progress");
         TextView status = ReflectionHelpers.getField(activity, "status");
+        // Remote focus must not land on a neighbouring setting while the pressed button is disabled.
+        assertSame(status, activity.getWindow().getDecorView().findFocus());
         assertEquals(View.VISIBLE, progress.getVisibility()); assertEquals(3, status.getMaxLines());
         assertSame(progress.getParent(), status.getParent()); assertFalse(progress.getParent() instanceof ScrollView);
         for (String name : Arrays.asList("check", "download", "choose", "source", "autoCheck")) assertFalse(field(name).isEnabled());
         queue.complete(); assertEquals(UpdateRepository.source(prefs), repository.checkedSource); assertEquals(0, repository.downloads);
         assertTrue(check.isEnabled()); assertEquals(View.GONE, progress.getVisibility());
+        assertTrue(check.isFocused()); assertFalse(status.isFocusable());
         assertEquals(View.VISIBLE, field("download").getVisibility()); assertNoInstaller();
     }
     @Test public void failedDownloadDeletesOnlyItsOwnUniqueFileAndCanRetry() throws Exception {

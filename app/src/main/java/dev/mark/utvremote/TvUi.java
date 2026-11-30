@@ -15,6 +15,7 @@ final class TvUi {
     static final int TEXT = 0xFFFAFAFA, MUTED = 0xFFCCCCDA;
     static final int RED = 0xFFEC1A3A, MAGENTA = 0xFFDD0063, ACCENT = 0xFFF54354;
 
+    static final float FOCUS_SCALE = 1.04f;
     static int dp(Context c, float value) { return Math.round(value * c.getResources().getDisplayMetrics().density); }
     static GradientDrawable shape(Context c, int fill, int stroke) {
         GradientDrawable bg = new GradientDrawable();
@@ -69,6 +70,10 @@ final class TvUi {
         v.setOnFocusChangeListener((view, focused) -> {
             view.setBackground(focused ? focusFrame(view.getContext()) : shape(view.getContext(), PANEL, 0));
             view.setElevation(dp(view.getContext(), focused ? 4 : 0));
+            // A slight lift makes the remote position obvious; parents keep FOCUS_SCALE room for it.
+            float scale = focused ? FOCUS_SCALE : 1f;
+            view.animate().cancel();
+            view.animate().scaleX(scale).scaleY(scale).setDuration(120).start();
         });
     }
     static void fullscreen(android.app.Activity activity) {

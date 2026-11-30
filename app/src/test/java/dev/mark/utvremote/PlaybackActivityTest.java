@@ -421,6 +421,58 @@ public final class PlaybackActivityTest {
         activity.dispatchKeyEvent(new android.view.KeyEvent(0, code));
         activity.dispatchKeyEvent(new android.view.KeyEvent(1, code));
     }
+    private void leave(ActivityController<PlaybackActivity> c) {
+        for (int i = 0; i < 3 && !c.get().isFinishing(); i++) c.get().onBackPressed();
+        assertTrue(c.get().isFinishing());
+    }
+    @Test public void leavingDuringFinalCreditsMarksTheEpisodeWatched() {
+        TestPlayer p = new TestPlayer(); p.position = p.duration - 90_000;
+        ActivityController<PlaybackActivity> c = ready(p);
+        try {
+            leave(c);
+            assertTrue(prefs().getBoolean("watched:" + URL, false));
+            assertEquals(0, prefs().getLong("position:" + URL, -1));
+        } finally { c.pause().stop().destroy(); }
+        assertEquals(0, prefs().getLong("position:" + URL, -1));
+    }
+    @Test public void leavingBeforeCreditsKeepsTheExactPosition() {
+        TestPlayer p = new TestPlayer(); p.position = p.duration - 5 * 60_000;
+        ActivityController<PlaybackActivity> c = ready(p);
+        try {
+            leave(c);
+            assertFalse(prefs().getBoolean("watched:" + URL, false));
+            assertEquals(p.position, prefs().getLong("position:" + URL, -1));
+        } finally { c.pause().stop().destroy(); }
+    }
+    @Test public void nextTrackDuringCreditsMarksTheEpisodeWatched() {
+        TestPlayer p = new TestPlayer(); p.position = p.duration - 60_000;
+        ActivityController<PlaybackActivity> c = ready(p);
+        try {
+            ReflectionHelpers.setField(c.get(), "nextUrl", "https://www.u-tv.ru/shows/mama-v-16/episodes/1900567/");
+            key(c.get(), android.view.KeyEvent.KEYCODE_MEDIA_NEXT);
+            assertTrue(c.get().isFinishing());
+            assertTrue(prefs().getBoolean("watched:" + URL, false));
+            assertEquals(0, prefs().getLong("position:" + URL, -1));
+        } finally { c.pause().stop().destroy(); }
+    }
+    @Test public void shortEpisodeIsNotMarkedWatchedWhenLeftNearItsEnd() {
+        TestPlayer p = new TestPlayer(); p.duration = 5 * 60_000; p.position = p.duration - 20_000;
+        ActivityController<PlaybackActivity> c = ready(p);
+        try {
+            leave(c);
+            assertFalse(prefs().getBoolean("watched:" + URL, false));
+            assertEquals(p.position, prefs().getLong("position:" + URL, -1));
+        } finally { c.pause().stop().destroy(); }
+    }
+    @Test public void homeDuringCreditsDoesNotMarkTheEpisodeWatched() {
+        TestPlayer p = new TestPlayer(); p.position = p.duration - 30_000;
+        ActivityController<PlaybackActivity> c = ready(p);
+        try {
+            c.pause().stop();
+            assertFalse(prefs().getBoolean("watched:" + URL, false));
+            assertEquals(p.position, prefs().getLong("position:" + URL, -1));
+        } finally { c.destroy(); }
+    }
     @Test public void remoteNextTrackKeyOpensNextEpisodeAndSavesPosition() {
         TestPlayer p = new TestPlayer(); ActivityController<PlaybackActivity> c = ready(p);
         try {

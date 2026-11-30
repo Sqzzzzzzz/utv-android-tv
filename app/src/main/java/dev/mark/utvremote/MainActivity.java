@@ -112,7 +112,8 @@ public final class MainActivity extends Activity {
         episodesLabel.setGravity(Gravity.CENTER_VERTICAL);
         page.addView(episodesLabel, new LinearLayout.LayoutParams(-1, dp(25)));
         grid = column(); grid.setClipChildren(false); grid.setClipToPadding(false);
-        grid.setPadding(dp(3), dp(12), dp(3), dp(4));
+        // Side padding leaves room for the focused card's TvUi.FOCUS_SCALE lift inside the scroll clip.
+        grid.setPadding(dp(8), dp(12), dp(8), dp(4));
         page.addView(grid, new LinearLayout.LayoutParams(-1, -2));
         footer = TvUi.text(this, NAV_HINT, 12, TvUi.MUTED);
         footer.setGravity(Gravity.CENTER_VERTICAL); footer.setSingleLine(true);
@@ -229,7 +230,7 @@ public final class MainActivity extends Activity {
         List<CatalogRepository.Episode> visible = new ArrayList<>();
         for (CatalogRepository.Episode e : episodes) if (e.season == selectedSeason) visible.add(e);
         LinearLayout line = null;
-        int availableWidth = getResources().getDisplayMetrics().widthPixels - dp(70) - dp(28);
+        int availableWidth = getResources().getDisplayMetrics().widthPixels - dp(80) - dp(28);
         int cardWidth = Math.max(dp(16), availableWidth / 3);
         int imageHeight = Math.round(Math.max(1, cardWidth - dp(8)) * 9f / 16f);
         for (int index = 0; index < visible.size(); index++) {
@@ -321,7 +322,7 @@ public final class MainActivity extends Activity {
         if (position > 0) { resume.setText("Продолжить · " + PlaybackActivity.time(position)); return; }
         // After a watched episode the resume target is the next one; "0:00" would hide which episode that is.
         String label = "Следующая серия";
-        for (CatalogRepository.Episode e : episodes) if (e.url.equals(url)) { label = "Смотреть · " + e.number + " серия"; break; }
+        for (CatalogRepository.Episode e : episodes) if (e.url.equals(url)) { label = "▶ " + e.title(); break; }
         resume.setText(label);
     }
     /** Remote focus aligns rows: the banner returns above the first row and scrolls away below it. */

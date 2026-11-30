@@ -141,8 +141,8 @@ public final class ShowSelectionActivity extends Activity {
         if(changed||hero.getDrawable()==null)hero.setImageResource(cover(show));
         title.setText(show.title);
         String url=watch.resumeUrl(show);
-        primary.setTag("resume:"+show.slug);primary.setText(url.isEmpty()?"▶ Смотреть":"▶ Продолжить");
         long position=url.isEmpty()?0:watch.prefs.getLong("position:"+url,0);
+        primary.setTag("resume:"+show.slug);primary.setText(position>0?"▶ Продолжить":"▶ Смотреть");
         // The next unwatched episode has no saved time; show only its name instead of a misleading "0:00".
         episode.setText(url.isEmpty()?"":watch.title(show,url).replace(show.title+" · ","")+(position>0?" · "+PlaybackActivity.time(position):""));
         episode.setVisibility(url.isEmpty()?View.GONE:View.VISIBLE);

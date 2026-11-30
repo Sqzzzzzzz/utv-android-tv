@@ -16,7 +16,8 @@ import java.util.concurrent.*;
 
 /** TV settings and explicit, user-confirmed APK updates. */
 public final class SettingsActivity extends Activity {
-    private static final int PICK_APK = 40, ALLOW_INSTALL = 41;
+    private static final int PICK_APK = 40, ALLOW_INSTALL = 41, SAVE_HISTORY = 42, LOAD_HISTORY = 43;
+    private Button saveHistory, loadHistory, undoHistory;
     private final ExecutorService network = Executors.newSingleThreadExecutor();
     private UpdateRepository repository = new UpdateRepository();
     private SharedPreferences prefs;
@@ -60,6 +61,11 @@ public final class SettingsActivity extends Activity {
                     .setNegativeButton("Назад", null).show();
         });
         note("Обратный отсчёт можно отменить кнопкой или любым нажатием пульта. При выходе из просмотра автопереход отменяется.");
+        saveHistory = action("Сохранить историю просмотра в файл", this::saveHistory);
+        loadHistory = action("Восстановить историю из файла", this::loadHistory);
+        undoHistory = action("Вернуть историю до восстановления", this::undoHistory);
+        undoHistory.setVisibility(HistoryBackup.previousCopy(getFilesDir()).isFile() ? View.VISIBLE : View.GONE);
+        note("При удалении приложения история и настройки просмотра стираются. Сохраните их в файл перед переустановкой.");
         try { note("Установлена версия " + getPackageManager().getPackageInfo(getPackageName(), 0).versionName); }
         catch (PackageManager.NameNotFoundException ignored) { }
         action("Диагностика загрузки", () -> NetworkDiagnostics.show(this));
@@ -68,11 +74,8 @@ public final class SettingsActivity extends Activity {
         source = action("Источник обновлений", this::editSource);
         check = action("Проверить обновления", () -> checkUpdates(false));
         download = action("Скачать и установить", this::downloadUpdate); download.setVisibility(verifiedFile == null ? View.GONE : View.VISIBLE);
-        choose = action("Установить обновление из APK", () -> {
-            try { startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("application/vnd.android.package-archive")
-                    .addCategory(Intent.CATEGORY_OPENABLE), PICK_APK); }
-            catch (ActivityNotFoundException e) { status.setText("На телевизоре нет выбора файлов. Открой APK через файловый менеджер."); }
-        });
+        choose = action("Установить обновление из APK", () -> pickFile("application/vnd.android.package-archive", null, "application/vnd.android.package-archive", PICK_APK,
+                "APK обновления «Ю»", "На телевизоре нет выбора файлов. Открой APK через файловый менеджер."));
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal); progress.setMax(1000); progress.setVisibility(View.GONE);
         root.addView(progress, new LinearLayout.LayoutParams(-1, dp(8)));
         status = TvUi.text(this, "", 13, TvUi.MUTED); status.setMaxLines(3);
@@ -101,6 +104,110 @@ public final class SettingsActivity extends Activity {
         autoCheck.setText("Автопроверка обновлений · " + (prefs.getBoolean("autoCheckUpdates", true) ? "включена" : "выключена"));
         source.setText(prefs.getString("updateSource", "").trim().isEmpty() ? "Источник обновлений · GitHub" : "Изменить источник обновлений");
         download.setText(verifiedFile == null ? "Скачать и установить" : "Установить проверенный APK");
+    }
+    private String historyName() {
+        return "utv-history-" + new java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(new Date()) + ".json";
+    }
+    private String exportHistory() throws IOException {
+        try { return HistoryBackup.export(prefs); }
+        catch (org.json.JSONException error) { throw new IOException("Не удалось подготовить файл истории.", error); }
+    }
+    private void writeHistory(Uri uri, String text) throws IOException {
+        OutputStream stream;
+        // "wt" truncates an overwritten file; a few providers only accept plain "w".
+        try { stream = getContentResolver().openOutputStream(uri, "wt"); }
+        catch (FileNotFoundException | IllegalArgumentException | UnsupportedOperationException unsupported) {
+            stream = getContentResolver().openOutputStream(uri, "w");
+        }
+        try (OutputStream out = stream) {
+            if (out == null) throw new IOException("Не удалось открыть файл.");
+            out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+    }
+    /** Android TV ships a stub that answers document intents with a toast and no picker; it does not count. */
+    private static final String TV_STUBS = "com.android.tv.frameworkpackagestubs";
+    private boolean canHandle(Intent intent) {
+        for (ResolveInfo info : getPackageManager().queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY))
+            if (info.activityInfo != null && !TV_STUBS.equals(info.activityInfo.packageName)) return true;
+        return false;
+    }
+    private android.content.ComponentName[] stubs(Intent intent) {
+        List<android.content.ComponentName> result = new ArrayList<>();
+        for (ResolveInfo info : getPackageManager().queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY))
+            if (info.activityInfo != null && TV_STUBS.equals(info.activityInfo.packageName))
+                result.add(new android.content.ComponentName(info.activityInfo.packageName, info.activityInfo.name));
+        return result.toArray(new android.content.ComponentName[0]);
+    }
+    /** The system picker when present, otherwise an installed file manager.
+     *  The file manager is looked up by the concrete file type: a gallery that accepts image/* also
+     *  matches a "*&#47;*" request and would otherwise be offered for a history file or an APK. */
+    private void pickFile(String type, String[] types, String fileType, int request, String title, String noPicker) {
+        Intent open = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type);
+        if (types != null) open.putExtra(Intent.EXTRA_MIME_TYPES, types);
+        Intent content = new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType(fileType);
+        // Some file managers label .json as text/plain or octet-stream and would hide the file otherwise.
+        if (types != null) content.putExtra(Intent.EXTRA_MIME_TYPES, types);
+        try {
+            if (canHandle(open)) startActivityForResult(open, request);
+            else if (canHandle(content)) startActivityForResult(Intent.createChooser(content, title)
+                    .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, stubs(content)), request);
+            else status.setText(noPicker);
+        } catch (ActivityNotFoundException | SecurityException e) { status.setText(noPicker); }
+    }
+    private void saveHistory() {
+        Intent create = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/json").putExtra(Intent.EXTRA_TITLE, historyName());
+        if (canHandle(create)) {
+            try { startActivityForResult(create, SAVE_HISTORY); return; }
+            catch (ActivityNotFoundException | SecurityException ignored) { }
+        }
+        saveHistoryToDownloads();
+    }
+    /** Without a document picker, Android 10+ can still place the file in Downloads. */
+    private void saveHistoryToDownloads() {
+        if (Build.VERSION.SDK_INT < 29) { status.setText("На телевизоре нет выбора файлов, сохранить историю не получится."); return; }
+        String name = historyName();
+        runTask("Сохраняем историю…", () -> {
+            android.content.ContentValues values = new android.content.ContentValues();
+            values.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name);
+            values.put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/json");
+            Uri uri = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) throw new IOException("Не удалось создать файл в «Загрузках».");
+            try { writeHistory(uri, exportHistory()); }
+            catch (IOException | RuntimeException error) { getContentResolver().delete(uri, null, null); throw error; }
+            runOnUiThread(() -> { if (alive()) status.setText("История сохранена в папку «Загрузки». "
+                    + "Скопируйте файл на флешку: после переустановки его можно будет открыть через файловый менеджер."); });
+        });
+    }
+    private void loadHistory() {
+        pickFile("*/*", new String[]{"application/json", "text/plain", "application/octet-stream"}, "application/json", LOAD_HISTORY,
+                "Файл истории «Ю»", "На телевизоре нет выбора файлов. Установите файловый менеджер, чтобы восстановить историю из файла.");
+    }
+    private void undoHistory() {
+        File copy = HistoryBackup.previousCopy(getFilesDir());
+        runTask("Проверяем сохранённую копию…", () -> {
+            HistoryBackup.Snapshot snapshot = HistoryBackup.parse(HistoryBackup.read(copy));
+            runOnUiThread(() -> { if (alive()) confirmRestore(snapshot, "Вернуть историю, которая была до восстановления?"); });
+        });
+    }
+    private void confirmRestore(HistoryBackup.Snapshot snapshot, String question) {
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(question)
+                .setMessage("Просмотренных серий в копии: " + snapshot.watched
+                        + ". Текущая история сохранится, её можно вернуть кнопкой «Вернуть историю до восстановления» "
+                        + "(хранится одна последняя копия).")
+                .setPositiveButton("Заменить", (d, w) -> runTask("Восстанавливаем историю…", () -> {
+                    HistoryBackup.keepPrevious(prefs, getFilesDir());
+                    HistoryBackup.apply(prefs, snapshot);
+                    runOnUiThread(() -> {
+                        if (!alive()) return;
+                        updateLabels(); undoHistory.setVisibility(View.VISIBLE);
+                        status.setText("История просмотра восстановлена.");
+                    });
+                }))
+                .setNegativeButton("Отмена", null).create();
+        // The dialog opens asynchronously after reading the file; a stray OK must not replace history.
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus());
+        dialog.show();
     }
     private void editSource() {
         EditText input = new EditText(this); input.setSingleLine(true); input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
@@ -233,6 +340,22 @@ public final class SettingsActivity extends Activity {
                     validate(file, 0); offerInstall(file, 0); ready = true;
                 } finally { if (!ready) file.delete(); }
             });
+        } else if (request == SAVE_HISTORY && result == RESULT_OK && data != null && data.getData() != null) {
+            Uri uri = data.getData();
+            runTask("Сохраняем историю…", () -> {
+                writeHistory(uri, exportHistory());
+                runOnUiThread(() -> { if (alive()) status.setText("История просмотра сохранена в файл."); });
+            });
+        } else if (request == LOAD_HISTORY && result == RESULT_OK && data != null && data.getData() != null) {
+            Uri uri = data.getData();
+            runTask("Проверяем файл истории…", () -> {
+                HistoryBackup.Snapshot snapshot;
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new IOException("Не удалось открыть файл.");
+                    snapshot = HistoryBackup.parse(HistoryBackup.read(in));
+                }
+                runOnUiThread(() -> { if (alive()) confirmRestore(snapshot, "Заменить историю просмотра данными из файла?"); });
+            });
         } else if (request == ALLOW_INSTALL) {
             if (getPackageManager().canRequestPackageInstalls()) recheckAndInstall();
             else status.setText("Установка не разрешена. Можно повторить установку и выдать разрешение.");
@@ -241,18 +364,34 @@ public final class SettingsActivity extends Activity {
     private interface Task { void run() throws Exception; }
     private boolean alive() { return !destroyed && !isDestroyed() && !isFinishing(); }
     private void runTask(String text, Task task) {
-        if (busy || !alive()) return; busy = true; status.setText(text); setBusy(true); progress.setIndeterminate(true); progress.setVisibility(View.VISIBLE);
+        if (busy || !alive()) return; busy = true; status.setText(text);
+        // Disabling the pressed button would push remote focus onto a neighbour, where the next OK
+        // toggles an unrelated setting. Park focus on the inert status line and restore it afterwards.
+        View pressed = getWindow().getDecorView().findFocus();
+        setBusy(true); progress.setIndeterminate(true); progress.setVisibility(View.VISIBLE);
+        if (pressed != null && !pressed.isEnabled()) {
+            status.setFocusable(true); status.setFocusableInTouchMode(true); status.requestFocus();
+        }
         network.execute(() -> {
             try { task.run(); }
             catch (Exception ex) { runOnUiThread(() -> {
                 if (alive()) { downloadWhenResumed = false; installWhenResumed = false;
                     status.setText(ex.getMessage() == null ? "Операция не выполнена. Можно повторить." : ex.getMessage()); }
             }); }
-            finally { runOnUiThread(() -> { if (alive()) { busy = false; setBusy(false); progress.setVisibility(View.GONE); runDeferred(); } }); }
+            finally { runOnUiThread(() -> { if (alive()) {
+                busy = false; setBusy(false); progress.setVisibility(View.GONE);
+                if (status.isFocused()) {
+                    // A button hidden by the task (e.g. a missing APK) hands focus to the update check, not the top.
+                    if (pressed != null && pressed.isShown() && pressed.isEnabled()) pressed.requestFocus();
+                    else check.requestFocus();
+                }
+                status.setFocusableInTouchMode(false); status.setFocusable(false);
+                runDeferred(); } }); }
         });
     }
     private void setBusy(boolean value) {
         check.setEnabled(!value); choose.setEnabled(!value); download.setEnabled(!value); source.setEnabled(!value); autoCheck.setEnabled(!value);
+        saveHistory.setEnabled(!value); loadHistory.setEnabled(!value); undoHistory.setEnabled(!value);
     }
     private void runDeferred() {
         if (!resumed || busy || !alive()) return;

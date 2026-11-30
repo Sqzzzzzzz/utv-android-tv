@@ -33,6 +33,8 @@ public final class PlaybackActivity extends Activity {
     private static final String PLAYBACK_HINT = "OK — пауза / пуск     ← → — перемотка     ↓ — управление     Menu — ещё     Назад — скрыть / каталог";
     private static final String DIALOG_HINT = "Стрелки — выбор     OK — нажать кнопку     Назад — каталог";
     private static final long LOAD_TIMEOUT_MS = 60_000;
+    private static final long CREDITS_MS = 120_000, MIN_CREDITS_EPISODE_MS = 10 * 60_000L;
+    private boolean leftInCredits;
     private final ExecutorService network = Executors.newSingleThreadExecutor();
     private HttpRequests streamRequest;
     private HttpRequests playbackRequests;
@@ -465,8 +467,8 @@ public final class PlaybackActivity extends Activity {
         long duration = player.getDuration();
         // A source failure before the timeline loads can report a placeholder position.
         if (state == Player.STATE_IDLE && duration == C.TIME_UNSET && position == 0) return;
-        // Only a real end counts as completed; pausing in the last seconds still resumes there.
-        if (completed || state == Player.STATE_ENDED) position = 0;
+        // A real end, or leaving during the final credits, counts as completed; pausing there still resumes.
+        if (completed || leftInCredits || state == Player.STATE_ENDED) position = 0;
         else if (duration != C.TIME_UNSET && duration > 0) position = Math.min(position, duration);
         resumePosition = position;
         String positionKey = "position:" + episodeUrl, durationKey = "duration:" + episodeUrl;
@@ -530,7 +532,16 @@ public final class PlaybackActivity extends Activity {
         if (messagePanel == null || messagePanel.getVisibility() == View.VISIBLE || endPanel.getVisibility() == View.VISIBLE) { cancelAutoNext(); finish(); return; }
         if (seeking) { cancelSeek(); showTransport(false); return; }
         if (transport.getVisibility() == View.VISIBLE) { hideTransport(); return; }
-        savePosition(); finish();
+        markWatchedIfInCredits(); savePosition(); finish();
+    }
+    /** Leaving the episode in its last minutes marks it watched; Home or pause keeps the exact position. */
+    private void markWatchedIfInCredits() {
+        if (player == null || completed || leftInCredits) return;
+        long duration = player.getDuration(), position = Math.max(0, player.getCurrentPosition());
+        if (duration == C.TIME_UNSET || duration < MIN_CREDITS_EPISODE_MS || position < duration * 9 / 10
+                || duration - position > CREDITS_MS) return;
+        leftInCredits = true;
+        watch.mark(show, episodeUrl, true);
     }
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         int key = event.getKeyCode();
@@ -754,6 +765,7 @@ public final class PlaybackActivity extends Activity {
         ++generation;
         cancelSeek();
         cancelAutoNext();
+        markWatchedIfInCredits();
         savePosition();
         cancelStreamLoad();
         closePlayerDialogs();
