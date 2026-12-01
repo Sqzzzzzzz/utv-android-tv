@@ -45,6 +45,16 @@ public final class PosterLoaderTest {
         assertTrue(PosterLoader.needsOriginal(large, 1280));
         assertTrue(PosterLoader.needsOriginal(null, 540));
     }
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test public void catalogueCardsUpgradeSharpThumbnailsToOriginalCoversButFilmstripsDoNot() {
+        String page = "https://www.u-tv.ru/shows/mama-v-16/episodes/1896636/";
+        // The site's 1200 px thumbnail is wider than a 1080p card yet heavily compressed.
+        Bitmap thumbnail = Bitmap.createBitmap(1200, 672, Bitmap.Config.ARGB_8888);
+        assertTrue(PosterLoader.wantsOriginal(true, page, thumbnail, 552));
+        assertFalse(PosterLoader.wantsOriginal(false, page, thumbnail, 448));
+        assertTrue(PosterLoader.wantsOriginal(false, page, null, 448));
+        assertFalse(PosterLoader.wantsOriginal(true, "https://evil.example/shows/mama-v-16/episodes/1/", thumbnail, 552));
+    }
     @Test public void imageRequestsAndRedirectsStayOnTheSupportedHttpsSources() throws Exception {
         assertTrue(PosterLoader.allowed(new URL("https://img.u-tv.ru/u/image.webp")));
         assertTrue(PosterLoader.allowed(new URL("https://cdn.media1.ru/static/videoplatform/posters/video/1/a.png")));

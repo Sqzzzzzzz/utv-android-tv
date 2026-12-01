@@ -18,7 +18,7 @@ public final class MainActivity extends Activity {
     static final String NAV_HINT = "OK — смотреть    Удержать OK — отметка    Назад — шоу";
     private final ExecutorService network = Executors.newSingleThreadExecutor();
     private final CatalogRepository repository = new CatalogRepository();
-    private final PosterLoader posters = new PosterLoader();
+    private final PosterLoader posters = new PosterLoader(true);
     private HttpRequests catalogRequest;
     private long lastCatalogLoad;
     private boolean stopped;

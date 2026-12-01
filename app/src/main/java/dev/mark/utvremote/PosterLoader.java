@@ -40,8 +40,11 @@ final class PosterLoader {
         static final OkHttpClient INSTANCE = HttpRequests.client(PosterLoader::allowed, 6, 8, 12);
     }
 
+    // Original covers rarely change; keep the card-sized copy longer than site thumbnails.
+    private static final long ORIGINAL_MAX_AGE = 30L * 24 * 60 * 60 * 1000;
+
     private static final class Target {
-        final String url, page, diskKey, memoryKey;
+        final String url, page, diskKey, memoryKey, originalDiskKey, originalMemoryKey;
         final ImageView view;
         final int width;
         volatile boolean originalChecked;
@@ -53,14 +56,22 @@ final class PosterLoader {
             this.width = Math.max(1, Math.min(MAX_WIDTH, width));
             diskKey = page + "|" + url;
             memoryKey = diskKey + "|" + this.width;
+            originalDiskKey = "original|" + page;
+            originalMemoryKey = originalDiskKey + "|" + this.width;
         }
     }
 
     private final ThreadPoolExecutor workers = (ThreadPoolExecutor) Executors.newFixedThreadPool(3);
     private final Handler main = new Handler(Looper.getMainLooper());
     private final List<Target> targets = new ArrayList<>();
+    /** The site's card thumbnails are heavily compressed WebP (30–70 KB at 1200 px); large catalogue
+     *  cards always switch to the episode's original cover, as 0.6.4 did. Small filmstrips keep thumbnails. */
+    private final boolean preferOriginal;
     private HttpRequests batch = new HttpRequests();
     private boolean paused, closed;
+
+    PosterLoader() { this(false); }
+    PosterLoader(boolean preferOriginal) { this.preferOriginal = preferOriginal; }
 
     void newBatch() {
         cancelBatch();
@@ -96,19 +107,44 @@ final class PosterLoader {
 
     private void schedule(Target target) {
         if (paused) return;
+        Bitmap original = CACHE.get(target.originalMemoryKey);
+        if (original != null) { target.view.setImageBitmap(original); return; }
         Bitmap cached = CACHE.get(target.memoryKey);
         if (cached != null) {
             target.view.setImageBitmap(cached);
-            if (!needsOriginal(cached, target.width) || target.originalChecked || !CatalogRepository.isEpisodePage(target.page)) return;
+            if (!wantsOriginal(target, cached)) return;
         }
         HttpRequests request = batch;
         File directory = new File(target.view.getContext().getCacheDir(), "original-posters");
-        workers.execute(() -> load(target, cacheFile(directory, target.diskKey), request, cached));
+        workers.execute(() -> load(target, cacheFile(directory, target.diskKey),
+                cacheFile(directory, target.originalDiskKey), request, cached));
     }
 
-    private void load(Target target, File disk, HttpRequests request, Bitmap cached) {
+    private boolean wantsOriginal(Target target, Bitmap shown) {
+        return !target.originalChecked && !recentlyMissing(target.page)
+                && wantsOriginal(preferOriginal, target.page, shown, target.width);
+    }
+    /** Pages whose original cover could not be resolved are not re-requested on every redraw. */
+    private static final long MISSING_RETRY_MS = 30 * 60 * 1000L;
+    private static final java.util.Map<String, Long> MISSING = new java.util.concurrent.ConcurrentHashMap<>();
+    private static boolean recentlyMissing(String page) {
+        Long at = MISSING.get(page);
+        return at != null && android.os.SystemClock.elapsedRealtime() - at < MISSING_RETRY_MS;
+    }
+    static boolean wantsOriginal(boolean preferOriginal, String page, Bitmap shown, int width) {
+        return CatalogRepository.isEpisodePage(page) && (preferOriginal || needsOriginal(shown, width));
+    }
+
+    private void load(Target target, File disk, File originalDisk, HttpRequests request, Bitmap cached) {
         if (request.isCancelled()) return;
-        Bitmap image = cached != null ? cached : readCache(disk, target.width);
+        // A card-sized original from an earlier visit avoids both page requests and the large download.
+        Bitmap stored = readCache(originalDisk, target.width, ORIGINAL_MAX_AGE);
+        if (stored != null && !needsOriginal(stored, target.width)) {
+            publishOriginal(target, stored, request);
+            if (!request.isCancelled()) target.originalChecked = true;
+            return;
+        }
+        Bitmap image = cached != null ? cached : readCache(disk, target.width, MAX_AGE);
         if (image == null && !target.url.isEmpty()) {
             try {
                 byte[] data = download(target.url, request);
@@ -117,26 +153,33 @@ final class PosterLoader {
             } catch (IOException ignored) { }
         }
         if (image != null) publish(target, image, request);
-        if (needsOriginal(image, target.width) && !target.originalChecked
-                && CatalogRepository.isEpisodePage(target.page) && !request.isCancelled()) {
-            Bitmap fallback = image;
+        if (wantsOriginal(target, image) && !request.isCancelled()) {
             // Give the other cards their thumbnails before resolving an original.
-            try { workers.execute(() -> upgrade(target, disk, fallback, request)); }
+            Bitmap shown = image;
+            try { workers.execute(() -> upgrade(target, originalDisk, shown, request)); }
             catch (RejectedExecutionException ignored) { }
         }
     }
 
-    private void upgrade(Target target, File disk, Bitmap fallback, HttpRequests request) {
+    private void upgrade(Target target, File originalDisk, Bitmap shown, HttpRequests request) {
         if (request.isCancelled()) return;
         try {
             String source = new CatalogRepository().resolvePoster(target.page, request);
-            byte[] data = download(source, request);
-            Bitmap original = decode(data, target.width);
-            if (original != null && (fallback == null || original.getWidth() > fallback.getWidth()) && !request.isCancelled()) {
-                publish(target, original, request);
-                writeCache(disk, data);
-            }
-        } catch (IOException ignored) { }
+            Bitmap original = decode(download(source, request), target.width);
+            // Never trade a sharper-sized thumbnail for a smaller original.
+            int floor = shown == null ? 1 : Math.min(target.width, shown.getWidth());
+            if (original != null && original.getWidth() >= floor && !request.isCancelled()) {
+                publishOriginal(target, original, request);
+                // Only the catalogue stores covers: a narrow filmstrip copy would make the catalogue refetch.
+                if (preferOriginal) writeOriginal(originalDisk, original);
+            } else if (!request.isCancelled()) MISSING.put(target.page, android.os.SystemClock.elapsedRealtime());
+        } catch (IOException error) {
+            // Keep the thumbnail. A missing cover is remembered; a dropped connection is retried on the next visit.
+            String code = NetworkDiagnostics.code(error);
+            boolean transientNetwork = code.equals("TIMEOUT") || code.equals("DNS") || code.equals("CONNECT")
+                    || code.equals("HTTPS_TLS") || code.startsWith("HTTP_5");
+            if (!request.isCancelled() && !transientNetwork) MISSING.put(target.page, android.os.SystemClock.elapsedRealtime());
+        }
         finally { if (!request.isCancelled()) target.originalChecked = true; }
     }
 
@@ -147,9 +190,27 @@ final class PosterLoader {
     private void publish(Target target, Bitmap image, HttpRequests request) {
         if (request.isCancelled()) return;
         CACHE.put(target.memoryKey, image);
+        show(target, image, request);
+    }
+
+    private void publishOriginal(Target target, Bitmap image, HttpRequests request) {
+        if (request.isCancelled()) return;
+        CACHE.put(target.originalMemoryKey, image);
+        CACHE.remove(target.memoryKey); // the thumbnail is no longer shown for this card
+        show(target, image, request);
+    }
+
+    private void show(Target target, Bitmap image, HttpRequests request) {
         main.post(() -> {
             if (!request.isCancelled() && target.view.getTag() == target) target.view.setImageBitmap(image);
         });
+    }
+
+    /** Stores the decoded, card-sized cover (~0.2 MB) instead of the 1–1.5 MB source, so the 64 MB
+     *  disk cache keeps every episode of both shows. */
+    private void writeOriginal(File file, Bitmap image) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        if (image.compress(Bitmap.CompressFormat.JPEG, 92, bytes)) writeCache(file, bytes.toByteArray());
     }
 
     static boolean allowed(URL source) {
@@ -215,8 +276,8 @@ final class PosterLoader {
         } catch (java.security.NoSuchAlgorithmException error) { throw new AssertionError(error); }
     }
 
-    private Bitmap readCache(File file, int width) {
-        if (!file.isFile() || System.currentTimeMillis() - file.lastModified() > MAX_AGE || file.length() > MAX_IMAGE) return null;
+    private Bitmap readCache(File file, int width, long maxAge) {
+        if (!file.isFile() || System.currentTimeMillis() - file.lastModified() > maxAge || file.length() > MAX_IMAGE) return null;
         try { return decode(Files.readAllBytes(file.toPath()), width); }
         catch (IOException ignored) { return null; }
     }
